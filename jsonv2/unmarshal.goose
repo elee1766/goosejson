@@ -181,7 +181,7 @@ fn unmarshal_nullable<T>(src: const u8[:], dec: jsontext::Decoder&, out: Nullabl
     return true;
 }
 
-inline fn unmarshal_enum<E>(src: const u8[:], dec: jsontext::Decoder&, out: E&, opts: Options&, err: Error&) -> bool {
+fn unmarshal_enum_slow<E>(src: const u8[:], dec: jsontext::Decoder&, out: E&, err: Error&) -> bool {
     var s: i64 = 0;
     var l: i64 = 0;
     var esc = false;
@@ -209,6 +209,28 @@ inline fn unmarshal_enum<E>(src: const u8[:], dec: jsontext::Decoder&, out: E&, 
     return set_semantic_dec(err, dec, "unknown enum variant");
 }
 
+inline fn unmarshal_enum<E>(src: const u8[:], dec: jsontext::Decoder&, out: E&, opts: Options&, err: Error&) -> bool {
+    var p = dec.pos;
+    var slen: i64 = -1;
+    if dec.fast && p >= 0 && p < src.len {
+        if src[p] != '"' { p = jsontext::skip_ws_src(src, p); }
+        if p >= 0 && p + 25 <= src.len && src[p] == '"' {
+            slen = jsontext::scan_string_len_fast(src, p + 1, dec.check_utf8 && !dec.opts.allow_invalid_utf8);
+        }
+    }
+    guard slen >= 0 && slen <= 23 else {
+        return unmarshal_enum_slow(src, dec, out, err);
+    }
+    let start = p + 1;
+    let w = src[start..start + 24];
+    let raw = w[..slen];
+    const for <N, V> in variants<E> {
+        if raw == N { out = V; dec.pos = start + slen + 1; return true; }
+    }
+    dec.pos = p;
+    return set_semantic_dec(err, dec, "unknown enum variant");
+}
+
 fn unmarshal_array_stream<T>(src: const u8[:], dec: jsontext::Decoder&, out: T[>..]&, opts: Options&, err: Error&) -> bool {
     let p0 = jsontext::skip_ws(dec.src, dec.cls, dec.pos);
     if p0 < dec.src.len && dec.src[p0] == 'n' {
@@ -229,7 +251,9 @@ fn unmarshal_array<T>(src: const u8[:], dec: jsontext::Decoder&, out: T[>..]&, o
     if !dec.fast {
         return unmarshal_array_stream(src, dec, out, opts, err);
     }
-    var pos = jsontext::skip_ws_src(src, dec.pos);
+    var pos = dec.pos;
+    guard pos >= 0 else { return set_semantic_dec(err, dec, "expected array"); }
+    if pos < src.len && src[pos] != '[' { pos = jsontext::skip_ws_src(src, pos); }
     if pos < src.len && src[pos] == 'n' {
         guard jsontext::scan_null_src(src, pos) else { dec.pos = pos; return set_semantic_dec(err, dec, "expected null"); }
         dec.pos = pos;
@@ -239,7 +263,7 @@ fn unmarshal_array<T>(src: const u8[:], dec: jsontext::Decoder&, out: T[>..]&, o
     guard dec.depth < dec.st.max_depth else { dec.pos = pos; jsontext::dec_fail(dec, "exceeded max nesting depth"); return set_syntax_err(err, "unmarshal", dec.err); }
     dec.depth += 1;
     pos += 1;
-    pos = jsontext::skip_ws_src(src, pos);
+    if pos < src.len && src[pos] <= ' ' { pos = jsontext::skip_ws_src(src, pos); }
     if pos < src.len && src[pos] == ']' {
         dec.pos = pos + 1;
         dec.depth -= 1;
@@ -249,50 +273,67 @@ fn unmarshal_array<T>(src: const u8[:], dec: jsontext::Decoder&, out: T[>..]&, o
     loop {
         const if same<T, i64> {
             if !opts.stringify_numbers {
-                let v, ok = jsontext::scan_int_src(src, pos);
-                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                var v: i64 = 0;
+                let np = jsontext::scan_int_into(src, pos, v);
+                guard np >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                pos = np;
                 out.push(v);
             } else {
-                out.push(0);
+                let elem .= out.push(0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else const if same<T, i32> {
             if !opts.stringify_numbers {
-                let v, ok = jsontext::scan_int_src(src, pos);
-                guard ok && v >= -2147483648 && v <= 2147483647 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i32"); }
+                var v: i64 = 0;
+                let np = jsontext::scan_int_into(src, pos, v);
+                guard np >= 0 && v >= -2147483648 && v <= 2147483647 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i32"); }
+                pos = np;
                 out.push(v as! i32);
             } else {
-                out.push(0);
+                let elem .= out.push(0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else const if same<T, f64> {
             if !opts.stringify_numbers {
-                let v, ok = jsontext::scan_float_src(src, pos);
-                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                var v: f64 = 0.0;
+                let np = jsontext::scan_float_into(src, pos, v);
+                guard np >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                pos = np;
                 out.push(v);
             } else {
-                out.push(0.0);
+                let elem .= out.push(0.0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else const if same<T, bool> {
-            let v, ok = jsontext::scan_bool_src(src, pos);
-            guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
+            var v = false;
+            let np = jsontext::scan_bool_into(src, pos, v);
+            guard np >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
+            pos = np;
             out.push(v);
         } else {
-            out.push(init_elem);
+            let elem .= out.push(init_elem);
             dec.pos = pos;
             dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-            guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+            guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
             pos = dec.pos;
+        }
+        if pos < src.len && src[pos] == ',' {
+            pos += 1;
+            continue;
+        }
+        if pos < src.len && src[pos] == ']' {
+            dec.pos = pos + 1;
+            dec.depth -= 1;
+            return true;
         }
         pos = jsontext::skip_ws_src(src, pos);
         guard pos < src.len else { dec.pos = pos; jsontext::dec_fail(dec, "unexpected EOF in array"); return set_syntax_err(err, "unmarshal", dec.err); }
@@ -333,7 +374,9 @@ fn unmarshal_lim_array<E, A>(src: const u8[:], dec: jsontext::Decoder&, out: A&,
     if !dec.fast {
         return unmarshal_lim_array_stream<E>(src, dec, out, opts, err);
     }
-    var pos = jsontext::skip_ws_src(src, dec.pos);
+    var pos = dec.pos;
+    guard pos >= 0 else { return set_semantic_dec(err, dec, "expected array"); }
+    if pos < src.len && src[pos] != '[' { pos = jsontext::skip_ws_src(src, pos); }
     if pos < src.len && src[pos] == 'n' {
         guard jsontext::scan_null_src(src, pos) else { dec.pos = pos; return set_semantic_dec(err, dec, "expected null"); }
         dec.pos = pos;
@@ -343,7 +386,7 @@ fn unmarshal_lim_array<E, A>(src: const u8[:], dec: jsontext::Decoder&, out: A&,
     guard dec.depth < dec.st.max_depth else { dec.pos = pos; jsontext::dec_fail(dec, "exceeded max nesting depth"); return set_syntax_err(err, "unmarshal", dec.err); }
     dec.depth += 1;
     pos += 1;
-    pos = jsontext::skip_ws_src(src, pos);
+    if pos < src.len && src[pos] <= ' ' { pos = jsontext::skip_ws_src(src, pos); }
     if pos < src.len && src[pos] == ']' {
         dec.pos = pos + 1;
         dec.depth -= 1;
@@ -355,77 +398,92 @@ fn unmarshal_lim_array<E, A>(src: const u8[:], dec: jsontext::Decoder&, out: A&,
         guard out.len < out.cap else { dec.pos = pos; return set_semantic_dec(err, dec, "array exceeds fixed capacity"); }
         const if same<E, i32> {
             if !opts.stringify_numbers {
-                // Inline fast path for compact i32 arrays (e.g. [1,-1,3,42])
-                pos = jsontext::skip_ws_src(src, pos);
-                var p = pos;
-                var neg = false;
-                if p < src.len && src[p] == '-' { neg = true; p += 1; }
+                // BCE-free 16-byte window fast path for compact i32 arrays (e.g. [1,-1,3,42])
+                if pos >= 0 && pos < src.len && src[pos] <= ' ' { pos = jsontext::skip_ws_src(src, pos); }
                 var fast_ok = false;
-                if p < src.len {
-                    let d0 = src[p] - zero;
-                    if d0 == 0 && (p + 1 >= src.len || (src[p + 1] - zero) > 9 && src[p + 1] != '.' && src[p + 1] != 'e' && src[p + 1] != 'E') {
+                if pos >= 0 && pos + 13 <= src.len {
+                    var q = pos;
+                    var neg = false;
+                    if src[q] == '-' { neg = true; q += 1; }
+                    let win = src[q..q + 12];
+                    let d0 = win[0] - zero;
+                    if d0 == 0 && (win[1] - zero) > 9 && win[1] != '.' && win[1] != 'e' && win[1] != 'E' {
                         out.push(0);
-                        pos = p + 1;
+                        pos = q + 1;
                         fast_ok = true;
                     } else if d0 >= 1 && d0 <= 9 {
                         var v: i64 = d0;
-                        p += 1;
-                        let ds = p;
-                        while p < src.len {
-                            let d = src[p] - zero;
+                        var i: i64 = 1;
+                        while i < 10 {
+                            let d = win[i] - zero;
                             if d > 9 { break; }
                             v = v * 10 + d;
-                            p += 1;
+                            i += 1;
                         }
-                        if p - ds < 9 && (p >= src.len || (src[p] != '.' && src[p] != 'e' && src[p] != 'E')) {
+                        if i < 10 && win[i] != '.' && win[i] != 'e' && win[i] != 'E' {
                             out.push((if neg { -v } else { v }) as! i32);
-                            pos = p;
+                            pos = q + i;
                             fast_ok = true;
                         }
                     }
                 }
                 if !fast_ok {
-                    let v, ok = jsontext::scan_int_src(src, pos);
-                    guard ok && v >= -2147483648 && v <= 2147483647 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i32"); }
+                    var v: i64 = 0;
+                    let np = jsontext::scan_int_into(src, pos, v);
+                    guard np >= 0 && v >= -2147483648 && v <= 2147483647 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i32"); }
+                    pos = np;
                     out.push(v as! i32);
                 }
             } else {
-                out.push(0);
+                let elem .= out.push(0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else const if same<E, i64> {
             if !opts.stringify_numbers {
-                let v, ok = jsontext::scan_int_src(src, pos);
-                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                var v: i64 = 0;
+                let np = jsontext::scan_int_into(src, pos, v);
+                guard np >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                pos = np;
                 out.push(v);
             } else {
-                out.push(0);
+                let elem .= out.push(0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else const if same<E, f64> {
             if !opts.stringify_numbers {
-                let v, ok = jsontext::scan_float_src(src, pos);
-                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                var v: f64 = 0.0;
+                let np = jsontext::scan_float_into(src, pos, v);
+                guard np >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                pos = np;
                 out.push(v);
             } else {
-                out.push(0.0);
+                let elem .= out.push(0.0);
                 dec.pos = pos;
                 dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+                guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
                 pos = dec.pos;
             }
         } else {
-            out.push(init_elem);
+            let elem .= out.push(init_elem);
             dec.pos = pos;
             dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-            guard unmarshal_json_from(src, dec, out[out.len - 1], opts, err) else { return false; }
+            guard unmarshal_json_from(src, dec, elem, opts, err) else { return false; }
             pos = dec.pos;
+        }
+        if pos < src.len && src[pos] == ',' {
+            pos += 1;
+            continue;
+        }
+        if pos < src.len && src[pos] == ']' {
+            dec.pos = pos + 1;
+            dec.depth -= 1;
+            return true;
         }
         pos = jsontext::skip_ws_src(src, pos);
         guard pos < src.len else { dec.pos = pos; jsontext::dec_fail(dec, "unexpected EOF in array"); return set_syntax_err(err, "unmarshal", dec.err); }
@@ -614,9 +672,9 @@ fn unmarshal_struct_unordered_fast<T>(
                     }
                     const if same<U, i64> {
                         if !opts.stringify_numbers {
-                            let v, ok = jsontext::scan_int_src(src, pos);
-                            guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
-                            out.A = v;
+                            let vp = jsontext::scan_int_into(src, pos, out.A);
+                            guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                            pos = vp;
                         } else {
                             dec.pos = pos;
                             dec.st.cur_state = jsontext::ST_TOP_BEFORE;
@@ -625,9 +683,9 @@ fn unmarshal_struct_unordered_fast<T>(
                         }
                     } else const if same<U, f64> {
                         if !opts.stringify_numbers {
-                            let v, ok = jsontext::scan_float_src(src, pos);
-                            guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
-                            out.A = v;
+                            let vp = jsontext::scan_float_into(src, pos, out.A);
+                            guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                            pos = vp;
                         } else {
                             dec.pos = pos;
                             dec.st.cur_state = jsontext::ST_TOP_BEFORE;
@@ -635,21 +693,21 @@ fn unmarshal_struct_unordered_fast<T>(
                             pos = dec.pos;
                         }
                     } else const if same<U, bool> {
-                        let v, ok = jsontext::scan_bool_src(src, pos);
-                        guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
-                        out.A = v;
+                        let vp = jsontext::scan_bool_into(src, pos, out.A);
+                        guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
+                        pos = vp;
                     } else const if same<U, const u8[:]> {
-                        let s, l, esc, ok = jsontext::scan_string_src(src, pos, check_utf8);
-                        guard ok && !esc else { dec.pos = pos; return set_semantic_dec(err, dec, "expected unescaped string"); }
-                        out.A = src[s..s + l];
+                        let vp = jsontext::scan_string_borrowed(src, pos, out.A, check_utf8);
+                        guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected unescaped string"); }
+                        pos = vp;
                     } else const if same<U, u8[..8]> || same<U, u8[..16]> || same<U, u8[..24]> || same<U, u8[..32]>
                                  || same<U, u8[..48]> || same<U, u8[..64]> || same<U, u8[..128]> || same<U, u8[..256]> {
-                        let s, l, esc, ok = jsontext::scan_string_src(src, pos, check_utf8);
-                        guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected string"); }
-                        guard jsontext::unescape_into(src[s..s + l], out.A, esc) else {
+                        let vp = jsontext::scan_string_into(src, pos, out.A, check_utf8);
+                        guard vp >= 0 else {
                             dec.pos = pos;
                             return set_semantic_dec(err, dec, "string exceeds capacity or invalid escape");
                         }
+                        pos = vp;
                     } else {
                         dec.pos = pos;
                         dec.st.cur_state = jsontext::ST_TOP_BEFORE;
@@ -753,14 +811,16 @@ fn unmarshal_json_from<T>(src: const u8[:], dec: jsontext::Decoder&, out: T&, op
     }
 
     let check_utf8 = dec.check_utf8 && !dec.opts.allow_invalid_utf8;
-    var pos = jsontext::skip_ws_src(src, dec.pos);
+    var pos = dec.pos;
+    guard pos >= 0 else { return set_semantic_dec(err, dec, "expected object"); }
+    if pos < src.len && src[pos] != '{' { pos = jsontext::skip_ws_src(src, pos); }
     guard pos < src.len && src[pos] == '{' else { dec.pos = pos; return set_semantic_dec(err, dec, "expected object"); }
     guard dec.depth < dec.st.max_depth else { dec.pos = pos; jsontext::dec_fail(dec, "exceeded max nesting depth"); return set_syntax_err(err, "unmarshal", dec.err); }
     dec.depth += 1;
     pos += 1;
 
     // Speculative in-order field matching (zero key-scan, zero cls, zero StateMachine traffic);
-    // seamlessly hands off to `unmarshal_struct_unordered_fast` on any reordered, omitted, or extra key.
+    // single handoff at the bottom to `unmarshal_struct_unordered_fast` (GS_NOINLINE) keeps registers clean.
     var seen_mask: u64 = 0;
     var first = true;
     var in_order = true;
@@ -769,95 +829,74 @@ fn unmarshal_json_from<T>(src: const u8[:], dec: jsontext::Decoder&, out: T&, op
         if in_order {
             let fname = field_name(out, N);
             if fname.len > 0 {
-                let saved_pos = pos;
-                if !first {
-                    pos = jsontext::skip_ws_src(src, pos);
-                    if pos < src.len && src[pos] == ',' {
-                        pos += 1;
-                    } else {
-                        pos = saved_pos;
-                        in_order = false;
-                    }
-                }
-                if in_order {
-                    pos = jsontext::skip_ws_src(src, pos);
-                    let need = fname.len + 3;
-                    var key_ok = false;
-                    if pos + need <= src.len {
-                        let kwin = src[pos..pos + need];
-                        key_ok = kwin[0] == '"'
-                            && kwin[fname.len + 1] == '"'
-                            && kwin[fname.len + 2] == ':'
-                            && kwin[1..1 + fname.len] == fname;
-                    }
-                    if key_ok {
-                        pos += need;
-                        const if same<U, i64> {
-                            if !opts.stringify_numbers {
-                                let v, ok = jsontext::scan_int_src(src, pos);
-                                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
-                                out.A = v;
-                            } else {
-                                dec.pos = pos;
-                                dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                                guard unmarshal_json_from(src, dec, out.A, opts, err) else { return false; }
-                                pos = dec.pos;
-                            }
-                        } else const if same<U, f64> {
-                            if !opts.stringify_numbers {
-                                let v, ok = jsontext::scan_float_src(src, pos);
-                                guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
-                                out.A = v;
-                            } else {
-                                dec.pos = pos;
-                                dec.st.cur_state = jsontext::ST_TOP_BEFORE;
-                                guard unmarshal_json_from(src, dec, out.A, opts, err) else { return false; }
-                                pos = dec.pos;
-                            }
-                        } else const if same<U, bool> {
-                            let v, ok = jsontext::scan_bool_src(src, pos);
-                            guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
-                            out.A = v;
-                        } else const if same<U, const u8[:]> {
-                            let s, l, esc, ok = jsontext::scan_string_src(src, pos, check_utf8);
-                            guard ok && !esc else { dec.pos = pos; return set_semantic_dec(err, dec, "expected unescaped string"); }
-                            out.A = src[s..s + l];
-                        } else const if same<U, u8[..8]> || same<U, u8[..16]> || same<U, u8[..24]> || same<U, u8[..32]>
-                                     || same<U, u8[..48]> || same<U, u8[..64]> || same<U, u8[..128]> || same<U, u8[..256]> {
-                            let s, l, esc, ok = jsontext::scan_string_src(src, pos, check_utf8);
-                            guard ok else { dec.pos = pos; return set_semantic_dec(err, dec, "expected string"); }
-                            guard jsontext::unescape_into(src[s..s + l], out.A, esc) else {
-                                dec.pos = pos;
-                                return set_semantic_dec(err, dec, "string exceeds capacity or invalid escape");
-                            }
+                var np = jsontext::consume_key_fast(src, pos, fname, first);
+                if np < 0 { np = jsontext::match_key_ws(src, pos, fname, first); }
+                if np >= 0 {
+                    pos = np;
+                    const if same<U, i64> {
+                        if !opts.stringify_numbers {
+                            let vp = jsontext::scan_int_into(src, pos, out.A);
+                            guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected i64"); }
+                            pos = vp;
                         } else {
                             dec.pos = pos;
                             dec.st.cur_state = jsontext::ST_TOP_BEFORE;
                             guard unmarshal_json_from(src, dec, out.A, opts, err) else { return false; }
                             pos = dec.pos;
                         }
-                        seen_mask |= (1 as u64) << fi;
-                        first = false;
+                    } else const if same<U, f64> {
+                        if !opts.stringify_numbers {
+                            let vp = jsontext::scan_float_into(src, pos, out.A);
+                            guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected f64"); }
+                            pos = vp;
+                        } else {
+                            dec.pos = pos;
+                            dec.st.cur_state = jsontext::ST_TOP_BEFORE;
+                            guard unmarshal_json_from(src, dec, out.A, opts, err) else { return false; }
+                            pos = dec.pos;
+                        }
+                    } else const if same<U, bool> {
+                        let vp = jsontext::scan_bool_into(src, pos, out.A);
+                        guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected bool"); }
+                        pos = vp;
+                    } else const if same<U, const u8[:]> {
+                        let vp = jsontext::scan_string_borrowed(src, pos, out.A, check_utf8);
+                        guard vp >= 0 else { dec.pos = pos; return set_semantic_dec(err, dec, "expected unescaped string"); }
+                        pos = vp;
+                    } else const if same<U, u8[..8]> || same<U, u8[..16]> || same<U, u8[..24]> || same<U, u8[..32]>
+                                 || same<U, u8[..48]> || same<U, u8[..64]> || same<U, u8[..128]> || same<U, u8[..256]> {
+                        let vp = jsontext::scan_string_into(src, pos, out.A, check_utf8);
+                        guard vp >= 0 else {
+                            dec.pos = pos;
+                            return set_semantic_dec(err, dec, "string exceeds capacity or invalid escape");
+                        }
+                        pos = vp;
                     } else {
-                        pos = saved_pos;
-                        in_order = false;
+                        dec.pos = pos;
+                        dec.st.cur_state = jsontext::ST_TOP_BEFORE;
+                        guard unmarshal_json_from(src, dec, out.A, opts, err) else { return false; }
+                        pos = dec.pos;
                     }
+                    seen_mask |= (1 as u64) << fi;
+                    first = false;
+                } else {
+                    in_order = false;
                 }
             }
         }
         fi += 1;
     }
 
-    pos = jsontext::skip_ws_src(src, pos);
-    if in_order && pos < src.len && src[pos] == '}' {
-        dec.pos = pos + 1;
-        dec.depth -= 1;
-        if opts.require_non_default_fields {
-            guard check_required_fields(dec, out, seen_mask, err) else { return false; }
-        }
-        return true;
+    if in_order && pos < src.len && src[pos] != '}' {
+        pos = jsontext::skip_ws_src(src, pos);
     }
-    return unmarshal_struct_unordered_fast(src, dec, out, opts, err, pos, first, seen_mask);
+    guard in_order && pos < src.len && src[pos] == '}' else {
+        return unmarshal_struct_unordered_fast(src, dec, out, opts, err, pos, first, seen_mask);
+    }
+    // Every non-ignored field of T was matched in-order above, so all required fields are present.
+    dec.pos = pos + 1;
+    dec.depth -= 1;
+    return true;
 }
 
 // --- Public top-level Unmarshal APIs ----------------------------------------
