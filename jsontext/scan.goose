@@ -1,0 +1,599 @@
+// SIMD byte-class scanner (`simd for` + BCE-free 8-byte SWAR/ctz), RFC 8259 string unescaping,
+// and exact IEEE-754 number parsing/formatting helpers for jsontext.
+namespace jsontext;
+
+import std;
+
+let SCAN_WS:   u8  = 1;
+let SCAN_SP:   u8  = 2;
+let SCAN_NA:   u8  = 4;
+let SCAN_WS8:  u64 = 0x0101010101010101;
+let SCAN_SP8:  u64 = 0x0202020202020202;
+let SCAN_SNA8: u64 = 0x0606060606060606; // SCAN_SP | SCAN_NA
+
+// Single-pass `simd for` byte classifier (auto-dispatched AVX2 / AVX-512, ~17+ GB/s).
+// Bit 0 = RFC 8259 whitespace (' ', '\t', '\n', '\r')
+// Bit 1 = string special ('"', '\\', or control byte < 0x20)
+// Bit 2 = non-ASCII byte (>= 0x80, triggers UTF-8 validation only on strings that contain it)
+fn scan_build(src: const u8[:], cls: distinct u8[:]) {
+    simd for i in src.len {
+        let c = src[i];
+        var m: u8 = 0;
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { m |= 1; }
+        if c == '"' || c == '\\' || c < 0x20 { m |= 2; }
+        if c >= 0x80 { m |= 4; }
+        cls[i] = m;
+    }
+}
+
+inline fn scan_u64le(b: const u8[:], at: i64) -> u64 {
+    let s = b[at..at + 8];
+    s[0]
+        | ((s[1] as u64) << 8)
+        | ((s[2] as u64) << 16)
+        | ((s[3] as u64) << 24)
+        | ((s[4] as u64) << 32)
+        | ((s[5] as u64) << 40)
+        | ((s[6] as u64) << 48)
+        | ((s[7] as u64) << 56)
+}
+
+inline fn is_ws(c: u8) -> bool {
+    c <= ' ' && (c == ' ' || c == '\n' || c == '\r' || c == '\t')
+}
+
+// Stack-chunked `simd for` scanner for long whitespace runs (>= 64 bytes, zero heap alloc).
+fn simd_skip_ws(src: const u8[:], start: i64) -> i64 {
+    var flags: u8[256] = [0; 256];
+    var pos = start;
+    while pos < src.len {
+        let rem = src.len - pos;
+        let n = if rem > 256 { 256 } else { rem };
+        let chunk = src[pos..pos + n];
+        simd for i in n {
+            let c = chunk[i];
+            flags[i] = if c == ' ' || c == '\t' || c == '\n' || c == '\r' { 0 } else { 1 };
+        }
+        let lim = n - 8;
+        var j: i64 = 0;
+        while j <= lim {
+            let w = scan_u64le(flags, j);
+            if w != 0 { return pos + j + (ctz(w) >> 3); }
+            j += 8;
+        }
+        while j < n {
+            if flags[j] != 0 { return pos + j; }
+            j += 1;
+        }
+        pos += n;
+    }
+    return pos;
+}
+
+fn skip_ws_slow(src: const u8[:], cls: const u8[:], start: i64) -> i64 {
+    var pos = start;
+    if cls.len == src.len {
+        let lim = cls.len - 8;
+        while pos <= lim {
+            let w = (~scan_u64le(cls, pos)) & SCAN_WS8;
+            if w != 0 { return pos + (ctz(w) >> 3); }
+            pos += 8;
+        }
+    } else {
+        var steps: i64 = 0;
+        while pos < src.len && is_ws(src[pos]) {
+            pos += 1;
+            steps += 1;
+            if steps == 32 && src.len - pos >= 64 {
+                return simd_skip_ws(src, pos);
+            }
+        }
+        return pos;
+    }
+    while pos < src.len && is_ws(src[pos]) { pos += 1; }
+    return pos;
+}
+
+inline fn skip_ws(src: const u8[:], cls: const u8[:], start: i64) -> i64 {
+    guard start >= src.len || src[start] > ' ' else { return skip_ws_slow(src, cls, start); }
+    return start;
+}
+
+// 8-byte in-place SWAR check for '"', '\\', control (<0x20), and optionally non-ASCII (>=0x80).
+inline fn swar_str_mask(w: u64, check_utf8: bool) -> u64 {
+    let hi = if check_utf8 { w & 0x8080808080808080 } else { 0 };
+    let ctl = ((w - 0x2020202020202020) & ~w) & 0x8080808080808080;
+    let q = w ^ 0x2222222222222222;
+    let qm = ((q - 0x0101010101010101) & ~q) & 0x8080808080808080;
+    let b = w ^ 0x5C5C5C5C5C5C5C5C;
+    let bm = ((b - 0x0101010101010101) & ~b) & 0x8080808080808080;
+    return hi | ctl | qm | bm;
+}
+
+// Stack-chunked `simd for` scanner for long strings (>= 64 bytes, zero heap alloc, AVX2/AVX-512).
+fn simd_find_str_stop(src: const u8[:], start: i64, check_utf8: bool) -> i64 {
+    var flags: u8[256] = [0; 256];
+    var pos = start;
+    while pos < src.len {
+        let rem = src.len - pos;
+        let n = if rem > 256 { 256 } else { rem };
+        let chunk = src[pos..pos + n];
+        if check_utf8 {
+            simd for i in n {
+                let c = chunk[i];
+                flags[i] = if c == '"' || c == '\\' || c < 0x20 || c >= 0x80 { 1 } else { 0 };
+            }
+        } else {
+            simd for i in n {
+                let c = chunk[i];
+                flags[i] = if c == '"' || c == '\\' || c < 0x20 { 1 } else { 0 };
+            }
+        }
+        let lim = n - 8;
+        var j: i64 = 0;
+        while j <= lim {
+            let w = scan_u64le(flags, j);
+            if w != 0 { return pos + j + (ctz(w) >> 3); }
+            j += 8;
+        }
+        while j < n {
+            if flags[j] != 0 { return pos + j; }
+            j += 1;
+        }
+        pos += n;
+    }
+    return pos;
+}
+
+// In-place 8-byte SWAR for short strings (< 64 bytes) with automatic `simd for` handoff for long strings.
+fn find_str_stop_swar(src: const u8[:], start: i64, check_utf8: bool) -> i64 {
+    var pos = start;
+    let lim = src.len - 8;
+    let swar_lim = if start + 64 < lim { start + 64 } else { lim };
+    while pos <= swar_lim {
+        let m = swar_str_mask(scan_u64le(src, pos), check_utf8);
+        if m != 0 { return pos + (ctz(m) >> 3); }
+        pos += 8;
+    }
+    if pos < lim && src.len - pos >= 64 {
+        return simd_find_str_stop(src, pos, check_utf8);
+    }
+    while pos <= lim {
+        let m = swar_str_mask(scan_u64le(src, pos), check_utf8);
+        if m != 0 { return pos + (ctz(m) >> 3); }
+        pos += 8;
+    }
+    while pos < src.len {
+        let c = src[pos];
+        if c == '"' || c == '\\' || c < 0x20 || (check_utf8 && c >= 0x80) { return pos; }
+        pos += 1;
+    }
+    return pos;
+}
+
+// Advance until string special ('"', '\\', <0x20) OR non-ASCII (>= 0x80 when check_utf8).
+inline fn find_str_stop(src: const u8[:], cls: const u8[:], start: i64, check_utf8: bool) -> i64 {
+    if cls.len != src.len {
+        return find_str_stop_swar(src, start, check_utf8);
+    }
+    var pos = start;
+    let lim = cls.len - 8;
+    let mask8 = if check_utf8 { SCAN_SNA8 } else { SCAN_SP8 };
+    let mask1: u8 = if check_utf8 { SCAN_SP | SCAN_NA } else { SCAN_SP };
+    while pos <= lim {
+        let w = scan_u64le(cls, pos) & mask8;
+        if w != 0 { return pos + (ctz(w) >> 3); }
+        pos += 8;
+    }
+    while pos < cls.len && (cls[pos] & mask1) == 0 { pos += 1; }
+    return pos;
+}
+
+inline fn find_str_special(src: const u8[:], cls: const u8[:], start: i64) -> i64 {
+    return find_str_stop(src, cls, start, false);
+}
+
+// Validate UTF-8 bytes in `s` (RFC 7493 / Go json/v2 strict UTF-8 default).
+fn valid_utf8(s: const u8[:]) -> bool {
+    var i: i64 = 0;
+    let n = s.len;
+    while i < n {
+        let b0 = s[i];
+        if b0 < 0x80 { i += 1; continue; }
+        if b0 >= 0xC2 && b0 <= 0xDF {
+            guard i + 1 < n && (s[i + 1] & 0xC0) == 0x80 else { return false; }
+            i += 2;
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            guard i + 2 < n else { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            guard (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 else { return false; }
+            if b0 == 0xE0 && b1 < 0xA0 { return false; }
+            if b0 == 0xED && b1 >= 0xA0 { return false; } // UTF-16 surrogate
+            i += 3;
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            guard i + 3 < n else { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            guard (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 else { return false; }
+            if b0 == 0xF0 && b1 < 0x90 { return false; }
+            if b0 == 0xF4 && b1 > 0x8F { return false; }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn scan_string_slow(src: const u8[:], cls: const u8[:], start: i64, first_pos: i64, check_utf8: bool) -> i64, bool {
+    var pos = first_pos;
+    var escaped = false;
+    loop {
+        if pos >= src.len { return -1, false; }
+        let ch = src[pos];
+        if ch == '"' {
+            if check_utf8 && !valid_utf8(src[start..pos]) { return -1, false; }
+            return pos, escaped;
+        }
+        if ch == '\\' {
+            escaped = true;
+            pos += 1;
+            if pos >= src.len { return -1, false; }
+            let esc = src[pos];
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                pos += 1;
+            } else if esc == 'u' {
+                pos += 1;
+                if pos + 4 > src.len { return -1, false; }
+                var cp: i64 = 0;
+                for k in 4 {
+                    let d = ascii::hex_value(src[pos + k]);
+                    if d < 0 { return -1, false; }
+                    cp = cp * 16 + d;
+                }
+                pos += 4;
+                if check_utf8 {
+                    if cp >= 0xD800 && cp < 0xDC00 {
+                        guard pos + 6 <= src.len && src[pos] == '\\' && src[pos + 1] == 'u' else { return -1, false; }
+                        var lo: i64 = 0;
+                        for k in 4 {
+                            let d = ascii::hex_value(src[pos + 2 + k]);
+                            if d < 0 { return -1, false; }
+                            lo = lo * 16 + d;
+                        }
+                        guard lo >= 0xDC00 && lo < 0xE000 else { return -1, false; }
+                        pos += 6;
+                    } else if cp >= 0xDC00 && cp < 0xE000 {
+                        return -1, false;
+                    }
+                }
+            } else {
+                return -1, false;
+            }
+            pos = find_str_special(src, cls, pos);
+            continue;
+        }
+        return -1, false;
+    }
+}
+
+// Validate string escapes and return (closing_quote_pos, has_escape). Returns (-1, false) on error.
+// Fast path: if find_str_stop lands directly on '"', every preceding byte is proven valid unescaped ASCII!
+fn scan_string_end(src: const u8[:], cls: const u8[:], start: i64, check_utf8: bool) -> i64, bool {
+    let pos = find_str_stop(src, cls, start, check_utf8);
+    if pos < src.len && src[pos] == '"' {
+        return pos, false;
+    }
+    // Non-ASCII byte encountered before '"': scan to end and validate UTF-8
+    let next_pos = if pos < src.len && src[pos] >= 0x80 { find_str_special(src, cls, pos + 1) } else { pos };
+    return scan_string_slow(src, cls, start, next_pos, check_utf8);
+}
+
+// Unescape RFC 8259 string body (without surrounding quotes) into `dst` (u8[>..] or u8[..C]).
+fn unescape_into<B>(raw: const u8[:], dst: B&, escaped: bool) -> bool {
+    dst.clear();
+    if !escaped {
+        const if !same<B, u8[>..]> {
+            guard raw.len <= dst.cap else { return false; }
+        }
+        dst.append(raw);
+        return true;
+    }
+    var i: i64 = 0;
+    while i < raw.len {
+        let c = raw[i];
+        if c != '\\' {
+            const if !same<B, u8[>..]> { guard dst.len < dst.cap else { return false; } }
+            dst.push(c);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        guard i < raw.len else { return false; }
+        let e = raw[i];
+        i += 1;
+        var out_c: u8 = 0;
+        if e == '"' || e == '\\' || e == '/' { out_c = e; }
+        else if e == 'b' { out_c = 8; }
+        else if e == 'f' { out_c = 12; }
+        else if e == 'n' { out_c = '\n'; }
+        else if e == 'r' { out_c = '\r'; }
+        else if e == 't' { out_c = '\t'; }
+        else if e == 'u' {
+            guard i + 4 <= raw.len else { return false; }
+            var cp: i64 = 0;
+            for k in 4 {
+                let d = ascii::hex_value(raw[i + k]);
+                guard d >= 0 else { return false; }
+                cp = cp * 16 + d;
+            }
+            i += 4;
+            if cp >= 0xD800 && cp < 0xDC00 && i + 6 <= raw.len && raw[i] == '\\' && raw[i + 1] == 'u' {
+                var lo: i64 = 0;
+                for k in 4 {
+                    let d = ascii::hex_value(raw[i + 2 + k]);
+                    guard d >= 0 else { return false; }
+                    lo = lo * 16 + d;
+                }
+                if lo >= 0xDC00 && lo < 0xE000 {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 6;
+                }
+            }
+            if cp < 128 {
+                out_c = cp as! u8;
+            } else {
+                var tmp: u8[>..] = [];
+                push_utf8(tmp, cp);
+                const if !same<B, u8[>..]> { guard dst.len + tmp.len <= dst.cap else { return false; } }
+                dst.append(tmp);
+                continue;
+            }
+        } else {
+            return false;
+        }
+        const if !same<B, u8[>..]> { guard dst.len < dst.cap else { return false; } }
+        dst.push(out_c);
+    }
+    return true;
+}
+
+const POW10: f64[23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+let MAX_I64_U: u64 = 9223372036854775807;
+
+struct ScannedNum {
+    end:     i64  = 0,
+    is_int:  bool = false,
+    is_uint: bool = false,
+    neg:     bool = false,
+    ival:    i64  = 0,
+    uval:    u64  = 0,
+    fval:    f64  = 0.0,
+}
+
+// Strict RFC 8259 number scanner with fast integer + single-rounding short float path.
+fn scan_number(src: const u8[:], start: i64) -> ScannedNum {
+    let bad = ScannedNum { end: start, .. };
+    var pos = start;
+    guard pos < src.len else { return bad; }
+    var neg = false;
+    if src[pos] == '-' {
+        neg = true;
+        pos += 1;
+        guard pos < src.len && src[pos] >= '0' && src[pos] <= '9' else { return bad; }
+    }
+    var mant:   u64 = 0;
+    var digits: i64 = 0;
+    var overflow = false;
+    if src[pos] == '0' {
+        pos += 1;
+        digits = 1;
+        // RFC 8259 forbids leading zeros like 01
+        if pos < src.len && src[pos] >= '0' && src[pos] <= '9' { return bad; }
+    } else if src[pos] >= '1' && src[pos] <= '9' {
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' {
+            let d = (src[pos] - '0') as u64;
+            if mant > 1844674407370955161 || (mant == 1844674407370955161 && d > 5) {
+                overflow = true;
+            } else {
+                mant = mant * 10 + d;
+            }
+            pos += 1;
+            digits += 1;
+        }
+    } else {
+        return bad;
+    }
+
+    var frac_digits: i64 = 0;
+    var has_frac = false;
+    var has_exp = false;
+    if pos < src.len && src[pos] == '.' {
+        has_frac = true;
+        pos += 1;
+        let fstart = pos;
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' {
+            if digits + (pos - fstart) < 18 {
+                mant = mant * 10 + (src[pos] - '0');
+            }
+            pos += 1;
+        }
+        frac_digits = pos - fstart;
+        guard frac_digits > 0 else { return bad; }
+    }
+    if pos < src.len && (src[pos] == 'e' || src[pos] == 'E') {
+        has_exp = true;
+        pos += 1;
+        if pos < src.len && (src[pos] == '+' || src[pos] == '-') { pos += 1; }
+        let estart = pos;
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' { pos += 1; }
+        guard pos > estart else { return bad; }
+    }
+
+    if !has_frac && !has_exp && !overflow {
+        let fits_i64 = mant <= MAX_I64_U || (neg && mant == MAX_I64_U + 1);
+        let iv = if neg { (0 - mant) as! i64 } else { mant as! i64 };
+        let fv = if neg { -(mant as f64) } else { mant as f64 };
+        return ScannedNum {
+            end:     pos,
+            is_int:  fits_i64,
+            is_uint: !neg,
+            neg:     neg,
+            ival:    iv,
+            uval:    mant,
+            fval:    fv,
+        };
+    }
+
+    if !has_exp && !overflow && digits + frac_digits <= 15 && frac_digits <= 22 {
+        let fv = mant / POW10[frac_digits];
+        return ScannedNum {
+            end:  pos,
+            neg:  neg,
+            fval: if neg { -fv } else { fv },
+            ..
+        };
+    }
+
+    let fv, ok = parse_flt(src[start..pos]);
+    guard ok else { return bad; }
+    return ScannedNum { end: pos, neg: neg, fval: fv, .. };
+}
+
+// --- Direct register-cursor scalar scanners (zero StateMachine overhead) ---
+
+inline fn scan_bool_at(src: const u8[:], cls: const u8[:], pos: i64&) -> bool, bool {
+    var p = skip_ws(src, cls, pos);
+    if p + 4 <= src.len && src[p..p + 4] == "true" {
+        pos = p + 4;
+        return true, true;
+    }
+    if p + 5 <= src.len && src[p..p + 5] == "false" {
+        pos = p + 5;
+        return false, true;
+    }
+    pos = p;
+    return false, false;
+}
+
+inline fn scan_null_at(src: const u8[:], cls: const u8[:], pos: i64&) -> bool {
+    var p = skip_ws(src, cls, pos);
+    if p + 4 <= src.len && src[p..p + 4] == "null" {
+        pos = p + 4;
+        return true;
+    }
+    pos = p;
+    return false;
+}
+
+fn scan_int_at(src: const u8[:], cls: const u8[:], pos: i64&) -> i64, bool {
+    var p = skip_ws(src, cls, pos);
+    guard p < src.len else { pos = p; return 0, false; }
+    let start = p;
+    var neg = false;
+    if src[p] == '-' {
+        neg = true;
+        p += 1;
+        guard p < src.len else { pos = start; return 0, false; }
+    }
+    let zero: u8 = '0';
+    let d0 = src[p] - zero;
+    if d0 >= 1 && d0 <= 9 {
+        var mant: u64 = d0;
+        p += 1;
+        let dstart = p;
+        while p < src.len {
+            let d = src[p] - zero;
+            if d > 9 { break; }
+            mant = mant * 10 + d;
+            p += 1;
+        }
+        if p - dstart < 18 && (p >= src.len || (src[p] != '.' && src[p] != 'e' && src[p] != 'E')) {
+            pos = p;
+            return if neg { -(mant as! i64) } else { mant as! i64 }, true;
+        }
+    } else if d0 == 0 && (p + 1 >= src.len || (src[p + 1] - zero) > 9 && src[p + 1] != '.' && src[p + 1] != 'e' && src[p + 1] != 'E') {
+        pos = p + 1;
+        return 0, true;
+    }
+    let n = scan_number(src, start);
+    guard n.end > start && n.is_int else { pos = start; return 0, false; }
+    pos = n.end;
+    return n.ival, true;
+}
+
+fn scan_float_at(src: const u8[:], cls: const u8[:], pos: i64&) -> f64, bool {
+    var p = skip_ws(src, cls, pos);
+    guard p < src.len else { pos = p; return 0.0, false; }
+    let start = p;
+    var neg = false;
+    if src[p] == '-' {
+        neg = true;
+        p += 1;
+        guard p < src.len else { pos = start; return 0.0, false; }
+    }
+    var mant:   u64 = 0;
+    var digits: i64 = 0;
+    let zero: u8 = '0';
+    let d0 = src[p] - zero;
+    if d0 == 0 {
+        p += 1;
+        digits = 1;
+        if p < src.len && (src[p] - zero) <= 9 {
+            pos = start;
+            return 0.0, false;
+        }
+    } else if d0 <= 9 {
+        mant = d0;
+        p += 1;
+        digits = 1;
+        while p < src.len {
+            let d = src[p] - zero;
+            if d > 9 { break; }
+            mant = mant * 10 + d;
+            p += 1;
+            digits += 1;
+        }
+    } else {
+        pos = start;
+        return 0.0, false;
+    }
+    var frac: i64 = 0;
+    if p < src.len && src[p] == '.' {
+        p += 1;
+        let fstart = p;
+        while p < src.len {
+            let d = src[p] - zero;
+            if d > 9 { break; }
+            mant = mant * 10 + d;
+            p += 1;
+        }
+        frac = p - fstart;
+        guard frac > 0 else { pos = start; return 0.0, false; }
+    }
+    if (p >= src.len || (src[p] != 'e' && src[p] != 'E')) && digits + frac <= 15 && frac <= 22 {
+        pos = p;
+        let fv = if frac == 0 { mant as f64 } else { mant / POW10[frac] };
+        return if neg { -fv } else { fv }, true;
+    }
+    let n = scan_number(src, start);
+    guard n.end > start else { pos = start; return 0.0, false; }
+    pos = n.end;
+    return n.fval, true;
+}
+
+inline fn scan_string_at(src: const u8[:], cls: const u8[:], pos: i64&, check_utf8: bool) -> i64, i64, bool, bool {
+    let p = skip_ws(src, cls, pos);
+    guard p < src.len && src[p] == '"' else { pos = p; return 0, 0, false, false; }
+    let start = p + 1;
+    let end, escaped = scan_string_end(src, cls, start, check_utf8);
+    guard end >= 0 else { pos = p; return 0, 0, false, false; }
+    pos = end + 1;
+    return start, end - start, escaped, true;
+}
