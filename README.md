@@ -55,49 +55,41 @@ Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (
 
 ## Benchmarks
 
-Measured on an Intel Core i9-14900 with `hyperfine --warmup 3 --runs 10` (wall time includes process startup + file read) on nested `Order` / `User` / `Fill` / `Side` JSON with identical checksums across all implementations.
+Measured on an Intel Core i9-14900 pinned to P-core 0 (`taskset -c 0`), timed **in-process after file read and 10 warmup iterations** (excludes process startup and file I/O): `10` timed runs × `100` iterations of a `654 KiB` nested `Order` / `User` / `Fill` / `Side` JSON array (`63.8 MiB` input / `65.3 MiB` output, `250,000` orders per run, identical checksum `52614325900` across all unmarshalers).
 
-### Single-Threaded vs. `simdjson 5.6.0` (C++20 `-O3 -march=native`, `haswell` AVX2+PCLMULQDQ)
+Toolchains: Goose (`clang -O2`), `simdjson 5.6.0` (C++20 `-O3 -march=native`, `haswell` AVX2+PCLMULQDQ, with inline `std::array<Fill, 8>` / `std::array<int32_t, 8>` matching Goose's zero-malloc inline arrays), Rust `serde_json 1.0.157` (`--release`), Go `1.27.5` (`GOEXPERIMENT=jsonv2`).
 
-`100 × 654 KiB` (`63.8 MiB` input / `65.3 MiB` output, `250,000` orders, identical checksum `52614325900`; C++ `Order` uses inline `std::array<Fill, 8>` / `std::array<int32_t, 8>` to match Goose's zero-malloc inline arrays):
+### Single-Threaded Unmarshal (`63.8 MiB/run`, `250,000` orders)
 
-| Operation & Implementation | Wall Time (mean ± σ) | Loop Time / Throughput | Peak RSS |
-|---|---:|---:|---:|
-| Unmarshal — `simdjson 5.6` On Demand (stream, no struct) | 40.7 ± 5.6 ms | — | 5.1 MiB |
-| Unmarshal — `simdjson 5.6` On Demand (typed structs) | 50.2 ± 8.3 ms | 51.6 ms (1,237 MB/s) | 6.0 MiB |
-| **Unmarshal — `goosejson` (inline `u8[..C]`, P-core)** | **54.8 ± 1.3 ms** | **48.8 ms (1,306 MB/s)** | **3.2 MiB** |
-| **Unmarshal — `goosejson` (borrowed `const u8[:]`, P-core)** | **59.2 ± 5.9 ms** | **50.2 ms (1,271 MB/s)** | **3.1 MiB** |
-| Unmarshal — `simdjson 5.6` DOM (parse + walk) | 63.3 ± 6.2 ms | 57.8 ms (1,104 MB/s) | 6.7 MiB |
-| **Marshal — `goosejson::marshal` (`const for`, P-core)** | **29.6 ± 0.7 ms** | **24.7 ms (2,641 MB/s)** | **4.0 MiB** |
-| **Marshal — `goosejson::marshal_into` (reused `u8[>..]`, P-core)** | **29.8 ± 0.7 ms** | **24.7 ms (2,648 MB/s)** | **4.0 MiB** |
-| Marshal — `simdjson 5.6` `string_builder` (handwritten `append_raw`) | 34.9 ± 6.8 ms | 24.1 ms (2,713 MB/s) | 7.2 MiB |
-
-### Single-Threaded vs. Rust `serde_json` & Go `1.27` `encoding/json/v2`
-
-`100 × 722.6 KiB` (`68.9 MiB` input / `70.4 MiB` output, identical checksum `65762638600`; Goose `clang -O2`, Rust `serde_json 1.0.157` `--release`, Go `1.27.5` `GOEXPERIMENT=jsonv2`):
-
-| Operation & Implementation | Wall Time (mean ± σ) | Loop Throughput | Peak RSS | Speedup vs Rust |
+| Implementation | Mean ± σ | Min | Throughput | vs. Rust |
 |---|---:|---:|---:|---:|
-| **Unmarshal — `goosejson` (borrowed `const u8[:]`)** | **63.9 ± 4.6 ms** | **1,201 MB/s** | **3.0 MiB** | **2.0× faster** |
-| **Unmarshal — `goosejson` (inline `u8[..C]`)** | **64.5 ± 11.7 ms** | **1,170 MB/s** | **2.9 MiB** | **2.0× faster** |
-| Unmarshal — Rust `serde_json 1.0.157` (`&'a str`) | 126.9 ± 6.0 ms | 592 MB/s | 3.1 MiB | 1.0× |
-| Unmarshal — Go 1.27 `encoding/json/v2` | 487.8 ± 30.0 ms | 146 MB/s | 9.5 MiB | 0.26× |
-| **Marshal — `goosejson::marshal`** | **38.6 ± 4.4 ms** | **2,128 MB/s** | **3.8 MiB** | **1.9× faster** |
-| **Marshal — `goosejson::marshal_into`** (reused `u8[>..]`) | **38.7 ± 4.9 ms** | **2,288 MB/s** | **3.7 MiB** | **1.9× faster** |
-| Marshal — Rust `serde_json 1.0.157` (`to_vec`) | 73.3 ± 7.3 ms | 1,187 MB/s | 3.9 MiB | 1.0× |
-| Marshal — Go 1.27 `encoding/json/v2` | 249.2 ± 15.6 ms | 285 MB/s | 11.6 MiB | 0.29× |
+| `simdjson 5.6` On Demand (stream, no struct) | 30.30 ± 0.47 ms | 29.39 ms | 2,105 MiB/s | 3.42× |
+| `simdjson 5.6` On Demand (typed structs) | 35.36 ± 0.59 ms | 34.45 ms | 1,804 MiB/s | 2.93× |
+| **`goosejson` (inline `u8[..C]`)** | **47.06 ± 1.78 ms** | **45.54 ms** | **1,355 MiB/s** | **2.20×** |
+| `simdjson 5.6` DOM (parse + walk) | 48.65 ± 0.67 ms | 47.74 ms | 1,311 MiB/s | 2.13× |
+| **`goosejson` (borrowed `const u8[:]`)** | **48.87 ± 1.27 ms** | **47.51 ms** | **1,305 MiB/s** | **2.12×** |
+| Rust `serde_json 1.0.157` (`&'a str`) | 103.68 ± 3.06 ms | 99.35 ms | 615 MiB/s | 1.00× |
+| Go `1.27.5` `encoding/json/v2` | 381.52 ± 10.88 ms | 369.58 ms | 167 MiB/s | 0.27× |
 
-*(Before the latest `marshal_struct_compact` + zero-`cls` SWAR pass above, which further improved `goosejson` marshal by ~25% and unmarshal by ~15%.)*
+### Single-Threaded Marshal (`65.3 MiB/run`, `250,000` orders)
+
+| Implementation | Mean ± σ | Min | Throughput | vs. Rust |
+|---|---:|---:|---:|---:|
+| `simdjson 5.6` `string_builder` (handwritten `append_raw`) | 23.08 ± 1.61 ms | 21.90 ms | 2,836 MiB/s | 2.61× |
+| **`goosejson::marshal` (`const for`)** | **23.18 ± 0.27 ms** | **22.68 ms** | **2,816 MiB/s** | **2.60×** |
+| **`goosejson::marshal_into` (reused `u8[>..]`)** | **23.51 ± 0.80 ms** | **22.70 ms** | **2,777 MiB/s** | **2.56×** |
+| Rust `serde_json 1.0.157` (`to_vec`) | 60.28 ± 1.42 ms | 56.94 ms | 1,086 MiB/s | 1.00× |
+| Go `1.27.5` `encoding/json/v2` | 230.46 ± 4.81 ms | 224.45 ms | 283 MiB/s | 0.26× |
 
 ### Multi-Core NDJSON (`par for` + `chunk_at` + `simd for`)
 
-`64 MiB` NDJSON (`250,000` full `OrderO` inline structs with `f64` fields, identical checksum `52624639742`):
+In-process timing (excludes startup and file I/O) on `64 MiB` NDJSON (`250,000` full `OrderO` inline structs with `f64` fields, identical checksum `52624639742`):
 
 | Operation | Time | Throughput |
 |---|---:|---:|
-| `split_ndjson_lines_par` (64 chunks, `par for` + `chunk_at` + `simd for`) | 3.49 ms | **18.3 GB/s** (`18,280 MB/s`) |
-| `unmarshal_lines` (single-threaded) | 72.7 ms | 879 MB/s |
-| **`unmarshal_lines_par` (fresh `out`, incl. 112 MiB init)** | **14.06 ms** | **4.54 GB/s** (`4,543 MB/s`) |
-| **`unmarshal_lines_par` (reused `out`)** | **11.38 ms** | **5.61 GB/s** (`5,613 MB/s`) |
+| `split_ndjson_lines_par` (64 chunks, `par for` + `chunk_at` + `simd for`) | 3.49 ms | **18.3 GiB/s** (`18,280 MiB/s`) |
+| `unmarshal_lines` (single-threaded) | 72.7 ms | 879 MiB/s |
+| **`unmarshal_lines_par` (fresh `out`, incl. 112 MiB init)** | **14.06 ms** | **4.54 GiB/s** (`4,543 MiB/s`) |
+| **`unmarshal_lines_par` (reused `out`)** | **11.38 ms** | **5.61 GiB/s** (`5,613 MiB/s`) |
 
 *(Structs with integer/string/enum/bool fields run in `unmarshal_lines_par` on stock Goose `v2026.7`; structs with `f64`/`f32` fields additionally require `std::parse_flt` to be pure/stackless in Goose's stdlib.)*

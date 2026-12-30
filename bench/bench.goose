@@ -1,6 +1,7 @@
 // Benchmark harness for goosejson (jsonv2::unmarshal & jsonv2::marshal, borrowed & inline).
 import std;
 import os;
+import math;
 import goosejson from "..";
 
 enum Side { Buy, Sell }
@@ -83,10 +84,29 @@ fn jsonv2::marshal_json_to(enc: jsontext::Encoder&, xs: OrderO[>..]&, opts: json
     jsonv2::marshal_array(enc, xs, opts, err)
 }
 
+fn report(label: const u8[:], times_ms: f64[:], total_bytes: u64, checksum: u64) {
+    var sum:  f64 = 0.0;
+    var best: f64 = times_ms[0];
+    for t in times_ms {
+        sum += t;
+        if t < best { best = t; }
+    }
+    let mean = sum / times_ms.len;
+    var var_sum: f64 = 0.0;
+    for t in times_ms {
+        let d = t - mean;
+        var_sum += d * d;
+    }
+    let sd = sqrt(var_sum / times_ms.len);
+    let mb = total_bytes / (1024.0 * 1024.0);
+    print(label, ": runs=", times_ms.len, " checksum=", checksum, " bytes=", total_bytes,
+          " mean_ms=", mean, " sd_ms=", sd, " min_ms=", best, " MB/s=", (mb * 1000.0) / mean);
+}
+
 fn main() {
     let argv = args();
     guard argv.len >= 4 else {
-        write_stderr("usage: bench <unmarshal-borrowed|unmarshal-inline|marshal> <file.json> <iters>\n");
+        write_stderr("usage: bench <unmarshal-borrowed|unmarshal-inline|marshal|marshal-into> <file.json> <iters> [runs=10]\n");
         exit(1);
     }
     let mode = argv[1];
@@ -94,80 +114,116 @@ fn main() {
     guard read_file(argv[2], src) else { write_stderr("cannot read file\n"); exit(1); }
     let iters, iok = parse_int(argv[3]);
     assert(iok);
+    var runs: i64 = 10;
+    if argv.len >= 5 {
+        let r, rok = parse_int(argv[4]);
+        assert(rok && r > 0);
+        runs = r;
+    }
+
+    var times: f64[>..] = [];
 
     if mode == "unmarshal-borrowed" {
-        let t0 = clock_ns();
-        var checksum: u64 = 0;
-        for _ in iters {
+        // Warmup (excluded from timing)
+        for _ in 10 {
             var book = BookB { .. };
             let err = jsonv2::unmarshal(src, book);
             if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
-            var acc: u64 = book.orders.len as u64;
-            for o in book.orders {
-                acc += o.symbol.len as u64;
-                acc += (o.user.uid.len + o.user.tier.len + o.user.email.len) as u64;
-                acc += (o.price as! i64) as u64;
-                for f in o.fills { acc += f.tx as u64; }
-                for fl in o.flags { acc += fl as u64; }
-            }
-            checksum += acc;
         }
-        let dt_ms = (clock_ns() - t0) / 1000000.0;
-        let mb = (src.len * iters) / (1024.0 * 1024.0);
-        print("goosejson_unmarshal_borrowed: iters=", iters, " checksum=", checksum,
-              " time_ms=", dt_ms, " MB/s=", (mb * 1000.0) / dt_ms);
+        var last_checksum: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var checksum: u64 = 0;
+            for _ in iters {
+                var book = BookB { .. };
+                let err = jsonv2::unmarshal(src, book);
+                if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
+                var acc: u64 = book.orders.len as u64;
+                for o in book.orders {
+                    acc += o.symbol.len as u64;
+                    acc += (o.user.uid.len + o.user.tier.len + o.user.email.len) as u64;
+                    acc += (o.price as! i64) as u64;
+                    for f in o.fills { acc += f.tx as u64; }
+                    for fl in o.flags { acc += fl as u64; }
+                }
+                checksum += acc;
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_checksum = checksum;
+        }
+        report("goosejson_unmarshal_borrowed", times, (src.len * iters) as u64, last_checksum);
     } else if mode == "unmarshal-inline" {
-        let t0 = clock_ns();
-        var checksum: u64 = 0;
-        for _ in iters {
+        for _ in 10 {
             var book = BookO { .. };
             let err = jsonv2::unmarshal(src, book);
             if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
-            var acc: u64 = book.orders.len as u64;
-            for o in book.orders {
-                acc += o.symbol.len as u64;
-                acc += (o.user.uid.len + o.user.tier.len + o.user.email.len) as u64;
-                acc += (o.price as! i64) as u64;
-                for f in o.fills { acc += f.tx as u64; }
-                for fl in o.flags { acc += fl as u64; }
-            }
-            checksum += acc;
         }
-        let dt_ms = (clock_ns() - t0) / 1000000.0;
-        let mb = (src.len * iters) / (1024.0 * 1024.0);
-        print("goosejson_unmarshal_inline: iters=", iters, " checksum=", checksum,
-              " time_ms=", dt_ms, " MB/s=", (mb * 1000.0) / dt_ms);
+        var last_checksum: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var checksum: u64 = 0;
+            for _ in iters {
+                var book = BookO { .. };
+                let err = jsonv2::unmarshal(src, book);
+                if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
+                var acc: u64 = book.orders.len as u64;
+                for o in book.orders {
+                    acc += o.symbol.len as u64;
+                    acc += (o.user.uid.len + o.user.tier.len + o.user.email.len) as u64;
+                    acc += (o.price as! i64) as u64;
+                    for f in o.fills { acc += f.tx as u64; }
+                    for fl in o.flags { acc += fl as u64; }
+                }
+                checksum += acc;
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_checksum = checksum;
+        }
+        report("goosejson_unmarshal_inline", times, (src.len * iters) as u64, last_checksum);
     } else if mode == "marshal" {
         var book = BookB { .. };
         let err0 = jsonv2::unmarshal(src, book);
         assert(jsonv2::is_ok(err0));
-        let t0 = clock_ns();
-        var total_bytes: u64 = 0;
-        for _ in iters {
-            let out, err = jsonv2::marshal(book);
+        for _ in 10 {
+            let _, err = jsonv2::marshal(book);
             assert(jsonv2::is_ok(err));
-            total_bytes += out.len as u64;
         }
-        let dt_ms = (clock_ns() - t0) / 1000000.0;
-        let mb = total_bytes / (1024.0 * 1024.0);
-        print("goosejson_marshal: iters=", iters, " bytes=", total_bytes,
-              " time_ms=", dt_ms, " MB/s=", (mb * 1000.0) / dt_ms);
+        var last_bytes: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var total_bytes: u64 = 0;
+            for _ in iters {
+                let out, err = jsonv2::marshal(book);
+                assert(jsonv2::is_ok(err));
+                total_bytes += out.len as u64;
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_bytes = total_bytes;
+        }
+        report("goosejson_marshal", times, last_bytes, 0);
     } else if mode == "marshal-into" {
         var book = BookB { .. };
         let err0 = jsonv2::unmarshal(src, book);
         assert(jsonv2::is_ok(err0));
         var out: u8[>..] = [];
-        let t0 = clock_ns();
-        var total_bytes: u64 = 0;
-        for _ in iters {
+        for _ in 10 {
             out.clear();
             let err = jsonv2::marshal_into(out, book);
             assert(jsonv2::is_ok(err));
-            total_bytes += out.len as u64;
         }
-        let dt_ms = (clock_ns() - t0) / 1000000.0;
-        let mb = total_bytes / (1024.0 * 1024.0);
-        print("goosejson_marshal_into: iters=", iters, " bytes=", total_bytes,
-              " time_ms=", dt_ms, " MB/s=", (mb * 1000.0) / dt_ms);
+        var last_bytes: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var total_bytes: u64 = 0;
+            for _ in iters {
+                out.clear();
+                let err = jsonv2::marshal_into(out, book);
+                assert(jsonv2::is_ok(err));
+                total_bytes += out.len as u64;
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_bytes = total_bytes;
+        }
+        report("goosejson_marshal_into", times, last_bytes, 0);
     }
 }
