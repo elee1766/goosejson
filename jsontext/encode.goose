@@ -140,18 +140,9 @@ const OUT_CLASS: u8[256] = [
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
 ];
 
-// Single-pass branchless ASCII fast check: returns 0=plain valid ASCII, 1=needs escaping (valid), 2=invalid UTF-8.
-inline fn classify_out_string(s: const u8[:], html: bool, js: bool, check_utf8: bool) -> i32 {
-    if !html && !js {
-        if s.len >= 64 {
-            if simd_check_out_ascii(s) { return 0; }
-        } else {
-            var bad: u8 = 0;
-            for c in s { bad |= OUT_CLASS[c]; }
-            if (bad & 5) == 0 { return 0; }
-            if (bad & 4) != 0 && check_utf8 && !valid_utf8(s) { return 2; }
-            return if (bad & 1) != 0 { 1 } else { 0 };
-        }
+fn classify_out_string_slow(s: const u8[:], html: bool, js: bool, check_utf8: bool) -> i32 {
+    if !html && !js && s.len >= 64 {
+        if simd_check_out_ascii(s) { return 0; }
     }
     var bad: u8 = 0;
     for c in s { bad |= OUT_CLASS[c]; }
@@ -161,6 +152,31 @@ inline fn classify_out_string(s: const u8[:], html: bool, js: bool, check_utf8: 
     }
     let esc_mask: u8 = if html { 3 } else { 1 };
     return if (bad & esc_mask) != 0 { 1 } else { 0 };
+}
+
+// Fast 8-byte SWAR check for compact plain ASCII strings (< 64 bytes); returns true if no escape/UTF-8 needed.
+inline fn is_plain_ascii_short(s: const u8[:]) -> bool {
+    var pos: i64 = 0;
+    let lim = s.len - 8;
+    while pos <= lim {
+        if swar_str_mask(scan_u64le(s, pos), true) != 0 { return false; }
+        pos += 8;
+    }
+    var bad: u8 = 0;
+    while pos < s.len {
+        bad |= OUT_CLASS[s[pos]];
+        pos += 1;
+    }
+    return (bad & 5) == 0;
+}
+
+// Single-pass branchless/SWAR/SIMD ASCII fast check: returns 0=plain valid ASCII, 1=needs escaping, 2=invalid UTF-8.
+inline fn classify_out_string(s: const u8[:], html: bool, js: bool, check_utf8: bool) -> i32 {
+    if !html && !js && s.len < 64 {
+        guard is_plain_ascii_short(s) else { return classify_out_string_slow(s, false, false, check_utf8); }
+        return 0;
+    }
+    return classify_out_string_slow(s, html, js, check_utf8);
 }
 
 fn write_hex4(out: u8[>..]&, v: u64) {

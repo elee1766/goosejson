@@ -300,27 +300,27 @@ fn read_int(d: Decoder&) -> i64, bool {
         finish_scalar(d);
         return 0, true;
     }
-    let n = scan_number(src, start);
-    guard n.end > start && n.is_int else {
+    let end, iv, ok = scan_int_exact(src, start);
+    guard ok else {
         dec_fail(d, "expected integer");
         return 0, false;
     }
-    d.pos = n.end;
+    d.pos = end;
     finish_scalar(d);
-    return n.ival, true;
+    return iv, true;
 }
 
 fn read_uint(d: Decoder&) -> u64, bool {
     guard prepare_value(d) else { return 0, false; }
     d.pos = skip_ws(d.src, d.cls, d.pos);
-    let n = scan_number(d.src, d.pos);
-    guard n.end > d.pos && n.is_uint else {
+    let end, uv, ok = scan_uint_exact(d.src, d.pos);
+    guard ok else {
         dec_fail(d, "expected unsigned integer");
         return 0, false;
     }
-    d.pos = n.end;
+    d.pos = end;
     finish_scalar(d);
-    return n.uval, true;
+    return uv, true;
 }
 
 fn read_float(d: Decoder&) -> f64, bool {
@@ -510,9 +510,9 @@ fn read_value_span(d: Decoder&) -> i64, i64, bool {
             guard d.pos + 4 <= d.src.len && d.src[d.pos..d.pos + 4] == "null" else { dec_fail(d, "invalid literal"); return 0, 0, false; }
             d.pos += 4;
         } else if c0 == '-' || (c0 >= '0' && c0 <= '9') {
-            let n = scan_number(d.src, d.pos);
-            guard n.end > d.pos else { dec_fail(d, "invalid number"); return 0, 0, false; }
-            d.pos = n.end;
+            let nend = scan_number_end(d.src, d.pos);
+            guard nend > d.pos else { dec_fail(d, "invalid number"); return 0, 0, false; }
+            d.pos = nend;
         } else {
             dec_fail(d, "unexpected character");
             return 0, 0, false;
@@ -521,14 +521,64 @@ fn read_value_span(d: Decoder&) -> i64, i64, bool {
         return start, d.pos, true;
     }
 
-    // Container value: step iteratively until depth returns to base_depth
+    // Container value: step iteratively without recursion or float parsing until depth returns to base_depth
     d.pos += 1;
     let pushed = if c0 == '{' { state_push_obj(d.st) } else { state_push_arr(d.st) };
     guard pushed else { dec_fail(d, "exceeded max nesting depth"); return 0, 0, false; }
 
+    let check_utf8 = d.check_utf8 && !d.opts.allow_invalid_utf8;
     while state_depth(d.st) > base_depth {
-        let _, ok = read_token(d);
-        guard ok else { return 0, 0, false; }
+        let st = state_cur(d.st);
+        if st == ST_OBJ_FIRST || st == ST_OBJ_NEXT {
+            let _, _, _, more = next_member(d);
+            guard d.err.ok else { return 0, 0, false; }
+            let _ = more;
+            continue;
+        }
+        if st == ST_ARR_FIRST || st == ST_ARR_NEXT {
+            d.pos = skip_ws(d.src, d.cls, d.pos);
+            if d.pos < d.src.len && d.src[d.pos] == ']' {
+                d.pos += 1;
+                state_pop(d.st);
+                continue;
+            }
+        }
+        guard prepare_value(d) else { return 0, 0, false; }
+        d.pos = skip_ws(d.src, d.cls, d.pos);
+        guard d.pos < d.src.len else { dec_fail(d, "unexpected EOF"); return 0, 0, false; }
+        let c = d.src[d.pos];
+        if c == '{' {
+            d.pos += 1;
+            guard state_push_obj(d.st) else { dec_fail(d, "exceeded max nesting depth"); return 0, 0, false; }
+        } else if c == '[' {
+            d.pos += 1;
+            guard state_push_arr(d.st) else { dec_fail(d, "exceeded max nesting depth"); return 0, 0, false; }
+        } else if c == '"' {
+            let end, _ = scan_string_end(d.src, d.cls, d.pos + 1, check_utf8);
+            guard end >= 0 else { dec_fail(d, "invalid string"); return 0, 0, false; }
+            d.pos = end + 1;
+            finish_scalar(d);
+        } else if c == 't' {
+            guard d.pos + 4 <= d.src.len && d.src[d.pos..d.pos + 4] == "true" else { dec_fail(d, "invalid literal"); return 0, 0, false; }
+            d.pos += 4;
+            finish_scalar(d);
+        } else if c == 'f' {
+            guard d.pos + 5 <= d.src.len && d.src[d.pos..d.pos + 5] == "false" else { dec_fail(d, "invalid literal"); return 0, 0, false; }
+            d.pos += 5;
+            finish_scalar(d);
+        } else if c == 'n' {
+            guard d.pos + 4 <= d.src.len && d.src[d.pos..d.pos + 4] == "null" else { dec_fail(d, "invalid literal"); return 0, 0, false; }
+            d.pos += 4;
+            finish_scalar(d);
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            let nend = scan_number_end(d.src, d.pos);
+            guard nend > d.pos else { dec_fail(d, "invalid number"); return 0, 0, false; }
+            d.pos = nend;
+            finish_scalar(d);
+        } else {
+            dec_fail(d, "unexpected character");
+            return 0, 0, false;
+        }
     }
     return start, d.pos, true;
 }

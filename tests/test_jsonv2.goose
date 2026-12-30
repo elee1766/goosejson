@@ -188,6 +188,13 @@ struct SmallRec {
     c: bool = false,
 }
 
+struct ParRec {
+    id:   i64,
+    name: u8[..32] = "",
+    side: Side     = Side.Buy,
+    ok:   bool     = false,
+}
+
 fn test_order_handoff_and_ndjson() {
     // Empty object: fails by default (missing required field 'a'), succeeds when require_non_default_fields = false
     let _, ereq = jsonv2::unmarshal<SmallRec>("{}");
@@ -231,11 +238,44 @@ fn test_order_handoff_and_ndjson() {
     assert(recs[0].a == 0 && recs[0].b == 0.25 && recs[0].c);
     assert(recs[199].a == 199 && recs[199].b == 199.25 && !recs[199].c);
 
-    // Error propagation in parallel NDJSON
+    // Error propagation in NDJSON
     nd.append("{\"a\":\"bad\"}\n");
     var bad_recs: SmallRec[>..] = [];
     let ebad = jsonv2::unmarshal_lines(nd, bad_recs);
     assert(!jsonv2::is_ok(ebad) && ebad.pointer == "/a");
+
+    // Multi-core `par for` + `chunk_at` NDJSON unmarshal (>= 64 KiB to exercise 2-pass chunked path)
+    var pnd: u8[>..] = [];
+    for i in 1500 {
+        format(
+            pnd,
+            "{\"id\":",
+            i,
+            ",\"name\":\"item_\\u00e9_",
+            i,
+            "\",\"side\":\"",
+            if i % 2 == 0 { "Buy" } else { "Sell" },
+            "\",\"ok\":",
+            if i % 2 == 0 { "true" } else { "false" },
+            ",\"extra\":3.14159}\n",
+        );
+    }
+    assert(pnd.len >= 65536);
+    var precs: ParRec[>..] = [];
+    let epar = jsonv2::unmarshal_lines_par(pnd, precs);
+    assert(jsonv2::is_ok(epar) && precs.len == 1500);
+    assert(precs[42].id == 42 && precs[42].name == "item_é_42" && precs[42].side == Side.Buy && precs[42].ok);
+    assert(precs[1499].id == 1499 && precs[1499].side == Side.Sell && !precs[1499].ok);
+
+    // Reused buffer path
+    let epar2 = jsonv2::unmarshal_lines_par(pnd, precs);
+    assert(jsonv2::is_ok(epar2) && precs.len == 1500 && precs[1000].id == 1000);
+
+    // Parallel chunked error propagation returns exact RFC 6901 pointer
+    pnd.append("{\"id\":\"oops\"}\n");
+    var bad_precs: ParRec[>..] = [];
+    let epar_bad = jsonv2::unmarshal_lines_par(pnd, bad_precs);
+    assert(!jsonv2::is_ok(epar_bad) && epar_bad.pointer == "/id");
 }
 
 fn main() {

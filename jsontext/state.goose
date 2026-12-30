@@ -6,13 +6,13 @@ namespace jsontext;
 import std;
 import .scan;
 
-let ST_TOP_BEFORE: u8 = 0;
-let ST_TOP_AFTER:  u8 = 1;
-let ST_OBJ_FIRST:  u8 = 2;
-let ST_OBJ_VAL:    u8 = 3;
-let ST_OBJ_NEXT:   u8 = 4;
-let ST_ARR_FIRST:  u8 = 5;
-let ST_ARR_NEXT:   u8 = 6;
+const ST_TOP_BEFORE: u8 = 0;
+const ST_TOP_AFTER:  u8 = 1;
+const ST_OBJ_FIRST:  u8 = 2;
+const ST_OBJ_VAL:    u8 = 3;
+const ST_OBJ_NEXT:   u8 = 4;
+const ST_ARR_FIRST:  u8 = 5;
+const ST_ARR_NEXT:   u8 = 6;
 
 struct StateMachine {
     cur_state: u8        = 0,

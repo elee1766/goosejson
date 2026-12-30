@@ -135,6 +135,41 @@ inline fn marshal_enum<E>(enc: jsontext::Encoder&, v: E&, opts: Options&, err: E
     }
 }
 
+fn marshal_array_compact<T>(out: u8[>..]&, enc: jsontext::Encoder&, xs: T[>..]&, opts: Options&, err: Error&) -> bool {
+    out.push('[');
+    const if same<T, i64> || same<T, i32> {
+        for x, idx in xs {
+            if idx > 0 { out.push(','); }
+            jsontext::append_i64_fast(out, x);
+        }
+    } else const if same<T, u64> || same<T, u32> {
+        for x, idx in xs {
+            if idx > 0 { out.push(','); }
+            jsontext::append_u64_fast(out, x);
+        }
+    } else const if same<T, f64> || same<T, f32> {
+        for x, idx in xs {
+            if idx > 0 { out.push(','); }
+            jsontext::append_float(out, x);
+        }
+    } else const if same<T, bool> {
+        for x, idx in xs {
+            if idx > 0 { out.push(','); }
+            out.append(if x { "true" } else { "false" });
+        }
+    } else {
+        let saved = enc.st.cur_state;
+        for &x, idx in xs {
+            if idx > 0 { out.push(','); }
+            enc.st.cur_state = jsontext::ST_TOP_BEFORE;
+            guard marshal_json_to(enc, x, opts, err) else { return false; }
+        }
+        enc.st.cur_state = saved;
+    }
+    out.push(']');
+    return true;
+}
+
 fn marshal_array<T>(enc: jsontext::Encoder&, xs: T[>..]&, opts: Options&, err: Error&) -> bool {
     if xs.len == 0 && opts.format_nil_slice_as_null {
         guard jsontext::write_null(enc) else { return set_syntax_err(err, "marshal", enc.err); }
@@ -142,38 +177,7 @@ fn marshal_array<T>(enc: jsontext::Encoder&, xs: T[>..]&, opts: Options&, err: E
     }
     if enc.compact && !opts.stringify_numbers {
         guard jsontext::enc_before_value(enc) else { return set_syntax_err(err, "marshal", enc.err); }
-        let out .= enc.out;
-        out.push('[');
-        const if same<T, i64> || same<T, i32> {
-            for x, idx in xs {
-                if idx > 0 { out.push(','); }
-                jsontext::append_i64_fast(out, x);
-            }
-        } else const if same<T, u64> || same<T, u32> {
-            for x, idx in xs {
-                if idx > 0 { out.push(','); }
-                jsontext::append_u64_fast(out, x);
-            }
-        } else const if same<T, f64> || same<T, f32> {
-            for x, idx in xs {
-                if idx > 0 { out.push(','); }
-                jsontext::append_float(out, x);
-            }
-        } else const if same<T, bool> {
-            for x, idx in xs {
-                if idx > 0 { out.push(','); }
-                out.append(if x { "true" } else { "false" });
-            }
-        } else {
-            let saved = enc.st.cur_state;
-            for &x, idx in xs {
-                if idx > 0 { out.push(','); }
-                enc.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard marshal_json_to(enc, x, opts, err) else { return false; }
-            }
-            enc.st.cur_state = saved;
-        }
-        out.push(']');
+        guard marshal_array_compact(enc.out, enc, xs, opts, err) else { return false; }
         jsontext::enc_after_scalar(enc);
         return true;
     }
@@ -185,6 +189,26 @@ fn marshal_array<T>(enc: jsontext::Encoder&, xs: T[>..]&, opts: Options&, err: E
     return true;
 }
 
+fn marshal_lim_array_compact<A>(out: u8[>..]&, enc: jsontext::Encoder&, xs: A&, opts: Options&, err: Error&) -> bool {
+    out.push('[');
+    const if same<A, i32[..8]> || same<A, i32[..16]> || same<A, i64[..8]> || same<A, i64[..16]> {
+        for x, idx in xs {
+            if idx > 0 { out.push(','); }
+            jsontext::append_i64_fast(out, x);
+        }
+    } else {
+        let saved = enc.st.cur_state;
+        for &x, idx in xs {
+            if idx > 0 { out.push(','); }
+            enc.st.cur_state = jsontext::ST_TOP_BEFORE;
+            guard marshal_json_to(enc, x, opts, err) else { return false; }
+        }
+        enc.st.cur_state = saved;
+    }
+    out.push(']');
+    return true;
+}
+
 fn marshal_lim_array<A>(enc: jsontext::Encoder&, xs: A&, opts: Options&, err: Error&) -> bool {
     if xs.len == 0 && opts.format_nil_slice_as_null {
         guard jsontext::write_null(enc) else { return set_syntax_err(err, "marshal", enc.err); }
@@ -192,23 +216,7 @@ fn marshal_lim_array<A>(enc: jsontext::Encoder&, xs: A&, opts: Options&, err: Er
     }
     if enc.compact && !opts.stringify_numbers {
         guard jsontext::enc_before_value(enc) else { return set_syntax_err(err, "marshal", enc.err); }
-        let out .= enc.out;
-        out.push('[');
-        const if same<A, i32[..8]> || same<A, i32[..16]> || same<A, i64[..8]> || same<A, i64[..16]> {
-            for x, idx in xs {
-                if idx > 0 { out.push(','); }
-                jsontext::append_i64_fast(out, x);
-            }
-        } else {
-            let saved = enc.st.cur_state;
-            for &x, idx in xs {
-                if idx > 0 { out.push(','); }
-                enc.st.cur_state = jsontext::ST_TOP_BEFORE;
-                guard marshal_json_to(enc, x, opts, err) else { return false; }
-            }
-            enc.st.cur_state = saved;
-        }
-        out.push(']');
+        guard marshal_lim_array_compact(enc.out, enc, xs, opts, err) else { return false; }
         jsontext::enc_after_scalar(enc);
         return true;
     }
@@ -251,21 +259,8 @@ fn marshal_struct_general<T>(enc: jsontext::Encoder&, v: T&, opts: Options&, err
     return true;
 }
 
-fn marshal_json_to<T>(enc: jsontext::Encoder&, v: T&, opts: Options&, err: Error&) -> bool {
-    const for <C> in [8, 16, 24, 32, 48, 64, 128, 256] {
-        const if same<T, u8[..C]> {
-            guard jsontext::write_string(enc, v) else { return set_syntax_err(err, "marshal", enc.err); }
-            return true;
-        }
-    }
-    if !enc.compact || opts.omit_zero_struct_fields || opts.stringify_numbers {
-        return marshal_struct_general(enc, v, opts, err);
-    }
-
-    // Zero-overhead compact struct serializer (direct writes into register-bound `out`)
-    guard jsontext::enc_before_value(enc) else { return set_syntax_err(err, "marshal", enc.err); }
-    let out .= enc.out;
-    let saved = enc.st.cur_state;
+// Direct data-stack compact struct serializer (`out` as direct param lets Goose hoist `stk->top` / `hdr->len` into registers).
+fn marshal_struct_compact<T>(out: u8[>..]&, enc: jsontext::Encoder&, v: T&, opts: Options&, err: Error&) -> bool {
     out.push('{');
     var first = true;
     const for <N, A, U> in fields<T> {
@@ -285,25 +280,35 @@ fn marshal_json_to<T>(enc: jsontext::Encoder&, v: T&, opts: Options&, err: Error
                 jsontext::append_float(out, v.A);
             } else const if same<U, bool> {
                 out.append(if v.A { "\":true" } else { "\":false" });
-            } else const if same<U, const u8[:]> || same<U, u8[>..]> {
+            } else const if same<U, const u8[:]> || same<U, u8[>..]>
+                         || same<U, u8[..8]> || same<U, u8[..16]> || same<U, u8[..24]> || same<U, u8[..32]>
+                         || same<U, u8[..48]> || same<U, u8[..64]> || same<U, u8[..128]> || same<U, u8[..256]> {
                 guard jsontext::append_colon_string_direct(out, enc, v.A) else { return set_syntax_err(err, "marshal", enc.err); }
             } else {
-                var handled = false;
-                const for <C> in [8, 16, 24, 32, 48, 64, 128, 256] {
-                    const if same<U, u8[..C]> {
-                        guard jsontext::append_colon_string_direct(out, enc, v.A) else { return set_syntax_err(err, "marshal", enc.err); }
-                        handled = true;
-                    }
-                }
-                if !handled {
-                    out.append("\":");
-                    enc.st.cur_state = jsontext::ST_TOP_BEFORE;
-                    guard marshal_json_to(enc, v.A, opts, err) else { return false; }
-                }
+                out.append("\":");
+                enc.st.cur_state = jsontext::ST_TOP_BEFORE;
+                guard marshal_json_to(enc, v.A, opts, err) else { return false; }
             }
         }
     }
     out.push('}');
+    return true;
+}
+
+fn marshal_json_to<T>(enc: jsontext::Encoder&, v: T&, opts: Options&, err: Error&) -> bool {
+    const for <C> in [8, 16, 24, 32, 48, 64, 128, 256] {
+        const if same<T, u8[..C]> {
+            guard jsontext::write_string(enc, v) else { return set_syntax_err(err, "marshal", enc.err); }
+            return true;
+        }
+    }
+    guard enc.compact && !opts.omit_zero_struct_fields && !opts.stringify_numbers else {
+        return marshal_struct_general(enc, v, opts, err);
+    }
+
+    guard jsontext::enc_before_value(enc) else { return set_syntax_err(err, "marshal", enc.err); }
+    let saved = enc.st.cur_state;
+    guard marshal_struct_compact(enc.out, enc, v, opts, err) else { return false; }
     if saved == jsontext::ST_TOP_BEFORE {
         enc.st.cur_state = jsontext::ST_TOP_AFTER;
     } else {

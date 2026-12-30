@@ -4,12 +4,12 @@ namespace jsontext;
 
 import std;
 
-let SCAN_WS:   u8  = 1;
-let SCAN_SP:   u8  = 2;
-let SCAN_NA:   u8  = 4;
-let SCAN_WS8:  u64 = 0x0101010101010101;
-let SCAN_SP8:  u64 = 0x0202020202020202;
-let SCAN_SNA8: u64 = 0x0606060606060606; // SCAN_SP | SCAN_NA
+const SCAN_WS:   u8  = 1;
+const SCAN_SP:   u8  = 2;
+const SCAN_NA:   u8  = 4;
+const SCAN_WS8:  u64 = 0x0101010101010101;
+const SCAN_SP8:  u64 = 0x0202020202020202;
+const SCAN_SNA8: u64 = 0x0606060606060606; // SCAN_SP | SCAN_NA
 
 // Single-pass `simd for` byte classifier (auto-dispatched AVX2 / AVX-512, ~17+ GB/s).
 // Bit 0 = RFC 8259 whitespace (' ', '\t', '\n', '\r')
@@ -345,8 +345,20 @@ fn unescape_into<B>(raw: const u8[:], dst: B&, escaped: bool) -> bool {
             if cp < 128 {
                 out_c = cp as! u8;
             } else {
-                var tmp: u8[>..] = [];
-                push_utf8(tmp, cp);
+                var tmp: u8[..4] = "";
+                if cp < 0x800 {
+                    tmp.push((0xC0 | (cp >> 6)) as! u8);
+                    tmp.push((0x80 | (cp & 0x3F)) as! u8);
+                } else if cp < 0x10000 {
+                    tmp.push((0xE0 | (cp >> 12)) as! u8);
+                    tmp.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
+                    tmp.push((0x80 | (cp & 0x3F)) as! u8);
+                } else {
+                    tmp.push((0xF0 | (cp >> 18)) as! u8);
+                    tmp.push((0x80 | ((cp >> 12) & 0x3F)) as! u8);
+                    tmp.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
+                    tmp.push((0x80 | (cp & 0x3F)) as! u8);
+                }
                 const if !same<B, u8[>..]> { guard dst.len + tmp.len <= dst.cap else { return false; } }
                 dst.append(tmp);
                 continue;
@@ -365,7 +377,7 @@ const POW10: f64[23] = [
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
-let MAX_I64_U: u64 = 9223372036854775807;
+const MAX_I64_U: u64 = 9223372036854775807;
 
 struct ScannedNum {
     end:     i64  = 0,
@@ -375,6 +387,100 @@ struct ScannedNum {
     ival:    i64  = 0,
     uval:    u64  = 0,
     fval:    f64  = 0.0,
+}
+
+// Syntax-only RFC 8259 number scanner (returns end offset, or `start` on invalid number).
+// Pure and stackless: used by skip_value/read_value_span without invoking float parsing.
+fn scan_number_end(src: const u8[:], start: i64) -> i64 {
+    var pos = start;
+    guard pos < src.len else { return start; }
+    if src[pos] == '-' {
+        pos += 1;
+        guard pos < src.len && src[pos] >= '0' && src[pos] <= '9' else { return start; }
+    }
+    if src[pos] == '0' {
+        pos += 1;
+        if pos < src.len && src[pos] >= '0' && src[pos] <= '9' { return start; }
+    } else if src[pos] >= '1' && src[pos] <= '9' {
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' { pos += 1; }
+    } else {
+        return start;
+    }
+    if pos < src.len && src[pos] == '.' {
+        pos += 1;
+        let fstart = pos;
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' { pos += 1; }
+        guard pos > fstart else { return start; }
+    }
+    if pos < src.len && (src[pos] == 'e' || src[pos] == 'E') {
+        pos += 1;
+        if pos < src.len && (src[pos] == '+' || src[pos] == '-') { pos += 1; }
+        let estart = pos;
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' { pos += 1; }
+        guard pos > estart else { return start; }
+    }
+    return pos;
+}
+
+// Pure, stackless exact signed integer scanner (handles full i64 range including -2^63).
+fn scan_int_exact(src: const u8[:], start: i64) -> i64, i64, bool {
+    var pos = start;
+    guard pos < src.len else { return start, 0, false; }
+    var neg = false;
+    if src[pos] == '-' {
+        neg = true;
+        pos += 1;
+        guard pos < src.len else { return start, 0, false; }
+    }
+    var mant: u64 = 0;
+    if src[pos] == '0' {
+        pos += 1;
+        if pos < src.len && src[pos] >= '0' && src[pos] <= '9' { return start, 0, false; }
+    } else if src[pos] >= '1' && src[pos] <= '9' {
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' {
+            let d = (src[pos] - '0') as u64;
+            if mant > 1844674407370955161 || (mant == 1844674407370955161 && d > 5) {
+                return start, 0, false;
+            }
+            mant = mant * 10 + d;
+            pos += 1;
+        }
+    } else {
+        return start, 0, false;
+    }
+    if pos < src.len && (src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E') {
+        return start, 0, false;
+    }
+    let fits_i64 = mant <= MAX_I64_U || (neg && mant == MAX_I64_U + 1);
+    guard fits_i64 else { return start, 0, false; }
+    let iv = if neg { (0 - mant) as! i64 } else { mant as! i64 };
+    return pos, iv, true;
+}
+
+// Pure, stackless exact unsigned integer scanner (full u64 range).
+fn scan_uint_exact(src: const u8[:], start: i64) -> i64, u64, bool {
+    var pos = start;
+    guard pos < src.len else { return start, 0, false; }
+    var mant: u64 = 0;
+    if src[pos] == '0' {
+        pos += 1;
+        if pos < src.len && src[pos] >= '0' && src[pos] <= '9' { return start, 0, false; }
+    } else if src[pos] >= '1' && src[pos] <= '9' {
+        while pos < src.len && src[pos] >= '0' && src[pos] <= '9' {
+            let d = (src[pos] - '0') as u64;
+            if mant > 1844674407370955161 || (mant == 1844674407370955161 && d > 5) {
+                return start, 0, false;
+            }
+            mant = mant * 10 + d;
+            pos += 1;
+        }
+    } else {
+        return start, 0, false;
+    }
+    if pos < src.len && (src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E') {
+        return start, 0, false;
+    }
+    return pos, mant, true;
 }
 
 // Strict RFC 8259 number scanner with fast integer + single-rounding short float path.
@@ -522,10 +628,10 @@ fn scan_int_at(src: const u8[:], cls: const u8[:], pos: i64&) -> i64, bool {
         pos = p + 1;
         return 0, true;
     }
-    let n = scan_number(src, start);
-    guard n.end > start && n.is_int else { pos = start; return 0, false; }
-    pos = n.end;
-    return n.ival, true;
+    let end, iv, ok = scan_int_exact(src, start);
+    guard ok else { pos = start; return 0, false; }
+    pos = end;
+    return iv, true;
 }
 
 fn scan_float_at(src: const u8[:], cls: const u8[:], pos: i64&) -> f64, bool {
@@ -596,4 +702,195 @@ inline fn scan_string_at(src: const u8[:], cls: const u8[:], pos: i64&, check_ut
     guard end >= 0 else { pos = p; return 0, 0, false, false; }
     pos = end + 1;
     return start, end - start, escaped, true;
+}
+
+// --- Zero-cls register-cursor scanners (used by jsonv2::unmarshal fast path) ---
+
+fn skip_ws_src_slow(src: const u8[:], start: i64) -> i64 {
+    var pos = start;
+    var steps: i64 = 0;
+    while pos < src.len && is_ws(src[pos]) {
+        pos += 1;
+        steps += 1;
+        if steps == 32 && src.len - pos >= 64 {
+            return simd_skip_ws(src, pos);
+        }
+    }
+    return pos;
+}
+
+inline fn skip_ws_src(src: const u8[:], start: i64) -> i64 {
+    guard start >= src.len || src[start] > ' ' else { return skip_ws_src_slow(src, start); }
+    return start;
+}
+
+fn scan_string_end_src_slow(src: const u8[:], start: i64, check_utf8: bool) -> i64, bool {
+    let pos = find_str_stop_swar(src, start, check_utf8);
+    if pos < src.len && src[pos] == '"' {
+        return pos, false;
+    }
+    let next_pos = if pos < src.len && src[pos] >= 0x80 { find_str_stop_swar(src, pos + 1, false) } else { pos };
+    return scan_string_slow(src, "", start, next_pos, check_utf8);
+}
+
+// Inline 1-word (<= 7-byte) SWAR fast path; falls back out-of-line (GS_NOINLINE via guard) for longer/escaped/non-ASCII strings.
+inline fn scan_string_end_src(src: const u8[:], start: i64, check_utf8: bool) -> i64, bool {
+    guard start + 8 <= src.len else { return scan_string_end_src_slow(src, start, check_utf8); }
+    let m = swar_str_mask(scan_u64le(src, start), check_utf8);
+    guard m != 0 else { return scan_string_end_src_slow(src, start, check_utf8); }
+    let p = start + (ctz(m) >> 3);
+    guard src[p] == '"' else { return scan_string_end_src_slow(src, start, check_utf8); }
+    return p, false;
+}
+
+inline fn scan_string_src(src: const u8[:], pos: i64&, check_utf8: bool) -> i64, i64, bool, bool {
+    let p = skip_ws_src(src, pos);
+    guard p < src.len && src[p] == '"' else { pos = p; return 0, 0, false, false; }
+    let start = p + 1;
+    let end, escaped = scan_string_end_src(src, start, check_utf8);
+    guard end >= 0 else { pos = p; return 0, 0, false, false; }
+    pos = end + 1;
+    return start, end - start, escaped, true;
+}
+
+inline fn scan_bool_src(src: const u8[:], pos: i64&) -> bool, bool {
+    let p = skip_ws_src(src, pos);
+    if p + 4 <= src.len && src[p..p + 4] == "true" {
+        pos = p + 4;
+        return true, true;
+    }
+    if p + 5 <= src.len && src[p..p + 5] == "false" {
+        pos = p + 5;
+        return false, true;
+    }
+    pos = p;
+    return false, false;
+}
+
+inline fn scan_null_src(src: const u8[:], pos: i64&) -> bool {
+    let p = skip_ws_src(src, pos);
+    if p + 4 <= src.len && src[p..p + 4] == "null" {
+        pos = p + 4;
+        return true;
+    }
+    pos = p;
+    return false;
+}
+
+fn scan_int_src(src: const u8[:], pos: i64&) -> i64, bool {
+    var p = skip_ws_src(src, pos);
+    guard p < src.len else { pos = p; return 0, false; }
+    let start = p;
+    var neg = false;
+    if src[p] == '-' {
+        neg = true;
+        p += 1;
+        guard p < src.len else { pos = start; return 0, false; }
+    }
+    let zero: u8 = '0';
+    let d0 = src[p] - zero;
+    if d0 >= 1 && d0 <= 9 {
+        var mant: u64 = d0;
+        p += 1;
+        let dstart = p;
+        // Bounds-check-free 16-byte window fast loop
+        if p + 16 <= src.len {
+            let win = src[p..p + 16];
+            var i: i64 = 0;
+            while i < 16 {
+                let d = win[i] - zero;
+                if d > 9 { break; }
+                mant = mant * 10 + d;
+                i += 1;
+            }
+            p += i;
+            if i < 16 {
+                let term = win[i];
+                if term != '.' && term != 'e' && term != 'E' {
+                    pos = p;
+                    return if neg { -(mant as! i64) } else { mant as! i64 }, true;
+                }
+            }
+        } else {
+            while p < src.len {
+                let d = src[p] - zero;
+                if d > 9 { break; }
+                mant = mant * 10 + d;
+                p += 1;
+            }
+            if p - dstart < 18 && (p >= src.len || (src[p] != '.' && src[p] != 'e' && src[p] != 'E')) {
+                pos = p;
+                return if neg { -(mant as! i64) } else { mant as! i64 }, true;
+            }
+        }
+    } else if d0 == 0 && (p + 1 >= src.len || (src[p + 1] - zero) > 9 && src[p + 1] != '.' && src[p + 1] != 'e' && src[p + 1] != 'E') {
+        pos = p + 1;
+        return 0, true;
+    }
+    let end, iv, ok = scan_int_exact(src, start);
+    guard ok else { pos = start; return 0, false; }
+    pos = end;
+    return iv, true;
+}
+
+fn scan_float_src(src: const u8[:], pos: i64&) -> f64, bool {
+    var p = skip_ws_src(src, pos);
+    guard p < src.len else { pos = p; return 0.0, false; }
+    let start = p;
+    var neg = false;
+    if src[p] == '-' {
+        neg = true;
+        p += 1;
+        guard p < src.len else { pos = start; return 0.0, false; }
+    }
+    let zero: u8 = '0';
+    // Bounds-check-free 16-byte window fast path (covers 99.9% of JSON numbers)
+    if p + 16 <= src.len {
+        let win = src[p..p + 16];
+        var mant:   u64 = 0;
+        var digits: i64 = 0;
+        var i:      i64 = 0;
+        let d0 = win[0] - zero;
+        if d0 == 0 {
+            i = 1;
+            digits = 1;
+            if (win[1] - zero) <= 9 { pos = start; return 0.0, false; }
+        } else if d0 <= 9 {
+            mant = d0;
+            i = 1;
+            digits = 1;
+            while i < 15 {
+                let d = win[i] - zero;
+                if d > 9 { break; }
+                mant = mant * 10 + d;
+                i += 1;
+                digits += 1;
+            }
+        } else {
+            pos = start;
+            return 0.0, false;
+        }
+        var frac: i64 = 0;
+        if i < 15 && win[i] == '.' {
+            i += 1;
+            let fstart = i;
+            while i < 16 {
+                let d = win[i] - zero;
+                if d > 9 { break; }
+                mant = mant * 10 + d;
+                i += 1;
+            }
+            frac = i - fstart;
+            guard frac > 0 else { pos = start; return 0.0, false; }
+        }
+        if i < 16 && digits + frac <= 15 && win[i] != 'e' && win[i] != 'E' && (win[i] - zero) > 9 {
+            pos = p + i;
+            let fv = if frac == 0 { mant as f64 } else { mant / POW10[frac] };
+            return if neg { -fv } else { fv }, true;
+        }
+    }
+    var q = start;
+    let v, ok = scan_float_at(src, "", q);
+    if ok { pos = q; } else { pos = start; }
+    return v, ok;
 }
