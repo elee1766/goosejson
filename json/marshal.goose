@@ -1,7 +1,7 @@
 // Semantic JSON marshaling via Goose `const for` over `jsontext::Encoder`.
 // Modeled on Go's encoding/json/v2: Marshal, MarshalInto, MarshalEncode, OmitZero,
 // RawValue, Nullable<T>, enums, and zero-vtable UFCS custom hooks.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;

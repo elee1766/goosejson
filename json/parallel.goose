@@ -4,7 +4,7 @@
 // - `unmarshal_array_par` / `unmarshal_field_array_par`: 2-state speculative 64-byte SIMD prefix-scan
 //   to locate exact depth-0 element boundaries in arbitrary JSON arrays, then parallel decode directly
 //   into `out.chunk_at(offsets, c)` with one reused `Decoder` per chunk.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;

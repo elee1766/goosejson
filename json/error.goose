@@ -1,5 +1,5 @@
 // Structured Syntax and Semantic errors with byte offset and RFC 6901 JSON Pointer.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;
@@ -124,7 +124,7 @@ fn set_semantic_enc(err: Error&, enc: jsontext::Encoder&, msg: const u8[:]) -> b
 
 fn format_error(e: Error&, out: u8[>..]&) {
     if e.kind == ErrorKind.Ok { return; }
-    out.append("jsonv2: ");
+    out.append("json: ");
     if e.action.len > 0 {
         out.append(e.action);
         out.push(' ');

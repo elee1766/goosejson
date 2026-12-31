@@ -10,16 +10,16 @@ An idiomatic [Goose](https://aardappel.github.io/goose/) JSON library modeled on
   - Implicit `:` and `,` enforced by a compact container state machine (`cur_state` + `frames: u8[..128]`) with on-demand RFC 6901 JSON Pointer reconstruction on error (zero happy-path pointer overhead).
   - Lazy L1-block 64-byte SIMD + SWAR bitmask structural scanner (`jsontext/mask.goose`: `classify_block64`, `find_escaped`, `prefix_xor`, `skip_container_masked`, `is_valid_fast`) for zero-allocation full-document validation and fast container skipping without allocating a document tape or `cls` buffer, plus 8-byte SWAR + stack-chunked `simd for` for strings, whitespace, and NDJSON splitting.
   - Raw value operations: `is_valid`, `compact`, `indent`, and RFC 8785 `canonicalize` (JCS).
-- **`jsonv2` (semantic layer)** — macro-free typed `marshal` / `unmarshal` over `jsontext` using Goose `const for` + `const if !has_default<A>`:
-  - Plain structs unmarshal by value (`let u, err = jsonv2::unmarshal<User>(src);`), in-place (`jsonv2::unmarshal(src, ord)` for `root struct` and loop reuse), or in NDJSON batches (`jsonv2::unmarshal_lines` / multi-core `jsonv2::unmarshal_lines_par` using `par for` + `chunk_at` + `simd for`).
+- **`json` (semantic layer)** — macro-free typed `marshal` / `unmarshal` over `jsontext` using Goose `const for` + `const if !has_default<A>`:
+  - Plain structs unmarshal by value (`let u, err = json::unmarshal<User>(src);`), in-place (`json::unmarshal(src, ord)` for `root struct` and loop reuse), or in NDJSON batches (`json::unmarshal_lines` / multi-core `json::unmarshal_lines_par` using `par for` + `chunk_at` + `simd for`).
   - Speculative in-order `const for` struct unmarshaling directly on a zero-`cls` register cursor (`pos`), with inline `<= 7`-byte SWAR string scanning and seamless handoff to a register-cursor unordered loop on reordered, missing, extra, escaped, or duplicate keys — zero per-field `StateMachine` traffic and stackless unmarshal path.
   - Zero-copy compact marshaling directly onto Goose's bump-pointer data stack (`u8[>..]`) via direct `out: u8[>..]&` parameter hoisting (`marshal_struct_compact`) and out-of-line cold paths (`marshal_struct_general`).
-  - Strict Go `json/v2` defaults: exact case-sensitive field matching, duplicate object key rejection (RFC 7493), empty slices as `[]`, strict UTF-8 & surrogate validation, and RFC 6901 JSON Pointer error reporting (`jsonv2: unmarshal /fills/0: missing required field 'tx'`).
+  - Strict Go `json/v2` defaults: exact case-sensitive field matching, duplicate object key rejection (RFC 7493), empty slices as `[]`, strict UTF-8 & surrogate validation, and RFC 6901 JSON Pointer error reporting (`json: unmarshal /fills/0: missing required field 'tx'`).
   - Automatic required vs. optional fields via `const if !has_default<A>` (fields without `= ...` are required; defaulted fields retain their declared defaults).
-  - Zero-vtable custom codecs via UFCS overloads (`jsonv2::unmarshal_json_from` / `jsonv2::marshal_json_to`), optional field rename/ignore (`jsonv2::field_name`), `jsonv2::RawValue`, `jsonv2::Nullable<T>`, enums (`variants<E>`), `omit_zero_struct_fields`, `stringify_numbers`, and `reject_unknown_members`.
-  - **Parallel multi-core JSON array & NDJSON pipelines** (`jsonv2/parallel.goose`): 2-pass stackless `par for` + `chunk_at` marshalers (`marshal_array_par`, `marshal_lines_par`) and a 2-state speculative 64-byte SIMD bracket/quote prefix-scan array unmarshaler (`unmarshal_array_par`, `unmarshal_field_array_par`) that splits any single large JSON array at exact depth-0 commas and decodes directly into a flat `T[>..]`.
-  - **Variable-size packed structs** (`jsonv2/packed.goose`): direct in-place unmarshaling into `u8[varint]` / `T[varint]` / `u8[]` / `T[]` fields (`unmarshal_packed_array`, `unmarshal_packed_field_array`, `unmarshal_packed_struct`) with zero capacity caps, zero heap pointers, ~2.3× smaller memory footprint than `[..C]` structs, and native `to_bytes` / `from_bytes` binary snapshots.
-  - **Compact position-independent DOMs** (`jsonv2/dom.goose`): both a zero-copy borrowed DOM (`root struct Dom` with 4-byte self-relative `DomNode&<u32>?` links and O(1) bulk drop) and a 100% self-contained flat binary DOM (`PackedNode` using variable-mode `PackedVal..` + inline `u8[varint]` keys/strings + 4-byte `PackedNode&<u32>?` links, **19 B/node**, directly serializable with `to_bytes` / `from_bytes`).
+  - Zero-vtable custom codecs via UFCS overloads (`json::unmarshal_json_from` / `json::marshal_json_to`), optional field rename/ignore (`json::field_name`), `json::RawValue`, `json::Nullable<T>`, enums (`variants<E>`), `omit_zero_struct_fields`, `stringify_numbers`, and `reject_unknown_members`.
+  - **Parallel multi-core JSON array & NDJSON pipelines** (`json/parallel.goose`): 2-pass stackless `par for` + `chunk_at` marshalers (`marshal_array_par`, `marshal_lines_par`) and a 2-state speculative 64-byte SIMD bracket/quote prefix-scan array unmarshaler (`unmarshal_array_par`, `unmarshal_field_array_par`) that splits any single large JSON array at exact depth-0 commas and decodes directly into a flat `T[>..]`.
+  - **Variable-size packed structs** (`json/packed.goose`): direct in-place unmarshaling into `u8[varint]` / `T[varint]` / `u8[]` / `T[]` fields (`unmarshal_packed_array`, `unmarshal_packed_field_array`, `unmarshal_packed_struct`) with zero capacity caps, zero heap pointers, ~2.3× smaller memory footprint than `[..C]` structs, and native `to_bytes` / `from_bytes` binary snapshots.
+  - **Compact position-independent DOMs** (`json/dom.goose`): both a zero-copy borrowed DOM (`root struct Dom` with 4-byte self-relative `DomNode&<u32>?` links and O(1) bulk drop) and a 100% self-contained flat binary DOM (`PackedNode` using variable-mode `PackedVal..` + inline `u8[varint]` keys/strings + 4-byte `PackedNode&<u32>?` links, **19 B/node**, directly serializable with `to_bytes` / `from_bytes`).
 
 ## Example
 
@@ -34,10 +34,10 @@ struct User {
     email:    u8[>..]     = [],     // owned buffer (full \uXXXX + surrogate unescaping)
 }
 
-let u, err = jsonv2::unmarshal<User>(payload);
-assert(jsonv2::is_ok(err));
+let u, err = json::unmarshal<User>(payload);
+assert(json::is_ok(err));
 
-let pretty, merr = jsonv2::marshal(u, jsonv2::Options {
+let pretty, merr = json::marshal(u, json::Options {
     text: jsontext::Options { multiline: true, indent: "  ", .. },
     ..
 });
@@ -51,7 +51,7 @@ Requires Goose `v2026.7+`.
 ./test.sh
 ```
 
-Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, `jsonv2::unmarshal<RawValue>`, `jsonv2::dom_parse`, and `jsonv2::parse_packed_dom`:
+Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, `json::unmarshal<RawValue>`, `json::dom_parse`, and `json::parse_packed_dom`:
 - **`y_*` (must accept):** `95 / 95` (0 failures)
 - **`n_*` (must reject):** `188 / 188` (0 failures)
 - **`i_*` (implementation-defined):** `35 / 35` (0 crashes — 10 huge-number cases accepted; 25 invalid UTF-8 / lone-surrogate / BOM / 500-deep nesting cases rejected per RFC 7493 / Go `json/v2` strict defaults)
@@ -162,6 +162,6 @@ Single-core runs pinned to P-core 0 (`100 × 2,500` orders, identical checksum `
 | **`OrderP` packed JSON unmarshal (`u8[varint]` + `T[varint]`)** | **119 B/order** (`0.43×` JSON, `2.29×` smaller than `OrderO`) | **35.62 ms / 1,866 MiB/s** | 194.65 ms / 342 MiB/s |
 | **`OrderP` verified binary reload (`from_bytes<OrderP[>..]>`)** | **28.4 MiB** for 250k orders | **6.82 ms / 4,163 MiB/s** *(9.75 GiB/s JSON-eq)* | — |
 | `simdjson 5.6` DOM (parse + walk) | tape + string buf | 55.48 ms / 1,198 MiB/s | 121.76 ms / 546 MiB/s |
-| **`jsonv2::PackedNode` DOM (`PackedVal..` + `&<u32>?`, parse + walk)** | **19 B/node** (`1.13 MiB` / 60k nodes) | **64.94 ms / 1,024 MiB/s** | **122.15 ms / 544 MiB/s** |
-| **`jsonv2::PackedNode` verified binary DOM reload (`from_bytes`)** | **19 B/node** (self-relative links verified) | **50.21 ms / 2,249 MiB/s** | — |
-| **`jsonv2::Dom` zero-copy borrowed DOM (`root struct`, parse + walk)** | 4-byte `&<u32>?` links, O(1) drop | **89.17 ms / 746 MiB/s** | 127.58 ms / 521 MiB/s |
+| **`json::PackedNode` DOM (`PackedVal..` + `&<u32>?`, parse + walk)** | **19 B/node** (`1.13 MiB` / 60k nodes) | **64.94 ms / 1,024 MiB/s** | **122.15 ms / 544 MiB/s** |
+| **`json::PackedNode` verified binary DOM reload (`from_bytes`)** | **19 B/node** (self-relative links verified) | **50.21 ms / 2,249 MiB/s** | — |
+| **`json::Dom` zero-copy borrowed DOM (`root struct`, parse + walk)** | 4-byte `&<u32>?` links, O(1) drop | **89.17 ms / 746 MiB/s** | 127.58 ms / 521 MiB/s |

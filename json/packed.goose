@@ -4,7 +4,7 @@
 // Packed structs store strings and nested arrays inline at their exact byte length with
 // zero heap pointers, zero fixed-capacity truncation, ~2.3x smaller memory footprint than
 // fixed-capacity `[..C]` structs, and direct `to_bytes` / `from_bytes` binary serialization.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;

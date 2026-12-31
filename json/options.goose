@@ -1,5 +1,5 @@
 // Semantic JSON options and helper wrapper types (modeled on Go's encoding/json/v2).
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;

@@ -733,7 +733,7 @@ inline fn scan_string_at(src: const u8[:], cls: const u8[:], pos: i64&, check_ut
     return start, end - start, escaped, true;
 }
 
-// --- Zero-cls register-cursor scanners (used by jsonv2::unmarshal fast path) ---
+// --- Zero-cls register-cursor scanners (used by json::unmarshal fast path) ---
 
 // Out-of-line cold whitespace scanner (8-byte space SWAR + SIMD handoff for long runs).
 // Kept > inline threshold so `skip_ws_src` stays a 2-instruction check in hot struct loops.

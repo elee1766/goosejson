@@ -1,7 +1,7 @@
 // Semantic JSON unmarshaling via Goose `const for` + `const if !has_default<A>` over `jsontext::Decoder`.
 // Modeled on Go's encoding/json/v2: exact key matching by default, duplicate-key rejection (RFC 7493),
 // optional unknown-member rejection, RawValue, Nullable<T>, enums, and zero-vtable UFCS custom hooks.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;
@@ -62,7 +62,7 @@ inline fn key_matches(key: const u8[:], field_name: const u8[:], ci: bool) -> bo
     return eq_fold_ascii(key, field_name);
 }
 
-// Optional field-name mapping hook (override `fn jsonv2::field_name(v: MyType&, name: const u8[:]) -> const u8[:]`
+// Optional field-name mapping hook (override `fn json::field_name(v: MyType&, name: const u8[:]) -> const u8[:]`
 // to rename a field or return "" to ignore it, equivalent to Go's `json:"alias"` / `json:"-"`).
 inline fn field_name<T>(v: T&, name: const u8[:]) -> const u8[:] {
     name

@@ -3,7 +3,7 @@
 // - `unmarshal_lines`: sequential NDJSON unmarshaler.
 // - `unmarshal_lines_par`: 2-pass zero-allocation-index multi-core NDJSON unmarshaler using
 //   `out.chunk_at(offsets, c)` so each core scans and decodes its contiguous slice directly in L1 cache.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.scan;

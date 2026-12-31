@@ -1,10 +1,10 @@
 // Compact position-independent JSON DOMs powered by Goose's memory model:
-// 1. `jsonv2::Dom` (`root struct`): zero-copy borrowed DOM with 4-byte self-relative `DomNode&<u32>?`
+// 1. `json::Dom` (`root struct`): zero-copy borrowed DOM with 4-byte self-relative `DomNode&<u32>?`
 //    links, zero per-node malloc/free, O(1) bulk drop, and iterative SWAR parsing.
-// 2. `jsonv2::PackedNode` (`parse_packed_dom`): 100% self-contained position-independent binary DOM
+// 2. `json::PackedNode` (`parse_packed_dom`): 100% self-contained position-independent binary DOM
 //    combining variable-mode enums (`PackedVal..`), `u8[varint]` inline strings/keys, and 4-byte
 //    self-relative links (`PackedNode&<u32>?`) — directly serializable with `to_bytes` / `from_bytes`.
-namespace jsonv2;
+namespace json;
 
 import std;
 import jsontext.token;
