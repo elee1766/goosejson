@@ -8,7 +8,7 @@ An idiomatic [Goose](https://aardappel.github.io/goose/) JSON library modeled on
   - `Kind` and value-typed `Token` enums (zero heap allocation, zero-copy `const u8[:]` string slices).
   - Zero-copy streaming `Decoder` (`peek_kind`, `read_token`, `read_value`, `skip_value`, plus direct register-cursor readers) and `Encoder` (`write_token`, `write_value`, pretty/compact formatting, HTML/JS escaping, exact shortest round-trip IEEE-754 floats with integer + 1–4 decimal fast paths and 8/4/2/1-digit Ryu fallback, `itoa`-style 2-digit integers, 8-byte SWAR + `OUT_CLASS` string checking).
   - Implicit `:` and `,` enforced by a compact container state machine (`cur_state` + `frames: u8[..128]`) with on-demand RFC 6901 JSON Pointer reconstruction on error (zero happy-path pointer overhead).
-  - Hybrid in-place 8-byte SWAR + stack-chunked `simd for` (AVX2/AVX-512 auto-dispatched, zero heap temporaries) for long strings, long whitespace runs, output string validation, and NDJSON newline splitting — plus `scan_build` for full-document `jsontext` scans.
+  - Lazy L1-block 64-byte SIMD + SWAR bitmask structural scanner (`jsontext/mask.goose`: `classify_block64`, `find_escaped`, `prefix_xor`, `skip_container_masked`, `is_valid_fast`) for zero-allocation full-document validation and fast container skipping without allocating a document tape or `cls` buffer, plus 8-byte SWAR + stack-chunked `simd for` for strings, whitespace, and NDJSON splitting.
   - Raw value operations: `is_valid`, `compact`, `indent`, and RFC 8785 `canonicalize` (JCS).
 - **`jsonv2` (semantic layer)** — macro-free typed `marshal` / `unmarshal` over `jsontext` using Goose `const for` + `const if !has_default<A>`:
   - Plain structs unmarshal by value (`let u, err = jsonv2::unmarshal<User>(src);`), in-place (`jsonv2::unmarshal(src, ord)` for `root struct` and loop reuse), or in NDJSON batches (`jsonv2::unmarshal_lines` / multi-core `jsonv2::unmarshal_lines_par` using `par for` + `chunk_at` + `simd for`).
@@ -17,6 +17,9 @@ An idiomatic [Goose](https://aardappel.github.io/goose/) JSON library modeled on
   - Strict Go `json/v2` defaults: exact case-sensitive field matching, duplicate object key rejection (RFC 7493), empty slices as `[]`, strict UTF-8 & surrogate validation, and RFC 6901 JSON Pointer error reporting (`jsonv2: unmarshal /fills/0: missing required field 'tx'`).
   - Automatic required vs. optional fields via `const if !has_default<A>` (fields without `= ...` are required; defaulted fields retain their declared defaults).
   - Zero-vtable custom codecs via UFCS overloads (`jsonv2::unmarshal_json_from` / `jsonv2::marshal_json_to`), optional field rename/ignore (`jsonv2::field_name`), `jsonv2::RawValue`, `jsonv2::Nullable<T>`, enums (`variants<E>`), `omit_zero_struct_fields`, `stringify_numbers`, and `reject_unknown_members`.
+  - **Parallel multi-core JSON array & NDJSON pipelines** (`jsonv2/parallel.goose`): 2-pass stackless `par for` + `chunk_at` marshalers (`marshal_array_par`, `marshal_lines_par`) and a 2-state speculative 64-byte SIMD bracket/quote prefix-scan array unmarshaler (`unmarshal_array_par`, `unmarshal_field_array_par`) that splits any single large JSON array at exact depth-0 commas and decodes directly into a flat `T[>..]`.
+  - **Variable-size packed structs** (`jsonv2/packed.goose`): direct in-place unmarshaling into `u8[varint]` / `T[varint]` / `u8[]` / `T[]` fields (`unmarshal_packed_array`, `unmarshal_packed_field_array`, `unmarshal_packed_struct`) with zero capacity caps, zero heap pointers, ~2.3× smaller memory footprint than `[..C]` structs, and native `to_bytes` / `from_bytes` binary snapshots.
+  - **Compact position-independent DOMs** (`jsonv2/dom.goose`): both a zero-copy borrowed DOM (`root struct Dom` with 4-byte self-relative `DomNode&<u32>?` links and O(1) bulk drop) and a 100% self-contained flat binary DOM (`PackedNode` using variable-mode `PackedVal..` + inline `u8[varint]` keys/strings + 4-byte `PackedNode&<u32>?` links, **19 B/node**, directly serializable with `to_bytes` / `from_bytes`).
 
 ## Example
 
@@ -48,32 +51,67 @@ Requires Goose `v2026.7+`.
 ./test.sh
 ```
 
-Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, and `jsonv2::unmarshal<RawValue>`:
+Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, `jsonv2::unmarshal<RawValue>`, `jsonv2::dom_parse`, and `jsonv2::parse_packed_dom`:
 - **`y_*` (must accept):** `95 / 95` (0 failures)
 - **`n_*` (must reject):** `188 / 188` (0 failures)
 - **`i_*` (implementation-defined):** `35 / 35` (0 crashes — 10 huge-number cases accepted; 25 invalid UTF-8 / lone-surrogate / BOM / 500-deep nesting cases rejected per RFC 7493 / Go `json/v2` strict defaults)
 
 ## Benchmarks
 
-Measured on an Intel Core i9-14900 pinned to P-core 0 (`taskset -c 0`), timed **in-process after file read and 10 warmup iterations** (excludes process startup and file I/O): `10` timed runs × `100` iterations of a `681 KiB` nested `Order` / `User` / `Fill` / `Side` JSON array (`66.5 MiB` input / `66.3–66.5 MiB` output, `250,000` orders per run, identical checksum `499906369687000` across all unmarshalers).
+Measured on an Intel Core i9-14900 pinned to P-core 0 (`taskset -c 0`) for single-threaded runs, timed **in-process after file read and 10 warmup iterations** (excludes process startup and file I/O): `10` timed runs × `100` iterations of a `681 KiB` nested `Order` / `User` / `Fill` / `Side` JSON array (`66.5 MiB` input / `66.3–66.5 MiB` output, `250,000` orders per run, identical checksum `499906369687000` across all full unmarshalers and `112937700` across all sparse unmarshalers).
 
 Toolchains: Goose (`clang -O2`), `simdjson 5.6.0` (C++20 `-O3 -march=native`, `haswell` AVX2+PCLMULQDQ, with inline `std::array<Fill, 8>` / `std::array<int32_t, 8>` matching Goose's zero-malloc inline arrays), Rust `serde_json 1.0.157` (`--release`), Go `1.27.5` (`GOEXPERIMENT=jsonv2`).
 
-### Single-Threaded Unmarshal (`66.5 MiB/run`, `250,000` orders)
+### Single-Threaded Unmarshal — Ordered vs. Randomly-Shuffled Keys (`66.5 MiB/run`, `250,000` orders)
+
+**Ordered keys** have fields in struct declaration order (typical Go/Rust/API JSON). **Randomly-shuffled keys** independently permute every `Order`, `User`, and `Fill` object's keys (`random.Random(42)`).
+
+#### Ordered Keys
 
 | Implementation | Mean ± σ | Min | Throughput | vs. Rust |
 |---|---:|---:|---:|---:|
-| **`goosejson` (inline `u8[..C]`)** | **33.79 ± 1.12 ms** | **32.09 ms** | **1,967 MiB/s** | **3.53×** |
-| **`goosejson` (borrowed `const u8[:]`)** | **35.26 ± 0.36 ms** | **34.57 ms** | **1,885 MiB/s** | **3.38×** |
-| `simdjson 5.6` On Demand (stream, no struct) | 38.35 ± 2.89 ms | 34.63 ms | 1,733 MiB/s | 3.11× |
-| `simdjson 5.6` On Demand (typed structs) | 41.59 ± 2.66 ms | 37.82 ms | 1,598 MiB/s | 2.87× |
-| `simdjson 5.6` DOM (parse + walk) | 55.93 ± 5.04 ms | 50.19 ms | 1,189 MiB/s | 2.13× |
-| Rust `serde_json 1.0.157` (`&'a str`) | 119.21 ± 2.95 ms | 113.03 ms | 558 MiB/s | 1.00× |
-| Go `1.27.5` `encoding/json/v2` | 436.66 ± 20.74 ms | 411.98 ms | 152 MiB/s | 0.27× |
+| **`goosejson` (inline `u8[..C]`)** | **29.19 ± 0.71 ms** | **28.10 ms** | **2,277 MiB/s** | **3.68×** |
+| `simdjson 5.6` On Demand (`o["key"]` lookup) | 33.31 ± 0.77 ms | 32.27 ms | 1,996 MiB/s | 3.23× |
+| **`goosejson` (borrowed `const u8[:]`)** | **33.98 ± 1.17 ms** | **32.60 ms** | **1,956 MiB/s** | **3.16×** |
+| `simdjson 5.6` DOM (parse + walk) | 47.91 ± 1.08 ms | 45.68 ms | 1,388 MiB/s | 2.24× |
+| `simdjson 5.6` On Demand (`for (auto f : o)` loop) | 49.53 ± 1.04 ms | 47.90 ms | 1,342 MiB/s | 2.17× |
+| Rust `serde_json 1.0.157` (`&'a str`) | 107.46 ± 6.47 ms | 101.54 ms | 619 MiB/s | 1.00× |
+| Go `1.27.5` `encoding/json/v2` | 396.74 ± 16.00 ms | 380.57 ms | 168 MiB/s | 0.27× |
 
-*(On in-order API/struct payloads, `goosejson`'s speculative `const for` path matches `,"key":` in a single branchless check with zero tape construction, beating `simdjson` On Demand even while enforcing Go `json/v2` duplicate-key and required-field checks; `simdjson`'s Stage-1 tape remains faster on heavily out-of-order or sparse-projection workloads.)*
+#### Randomly-Shuffled Keys
 
-### Single-Threaded Marshal (`66.3–66.5 MiB/run`, `250,000` orders)
+| Implementation | Mean ± σ | Min | Throughput | vs. Rust |
+|---|---:|---:|---:|---:|
+| **`goosejson` (inline `u8[..C]`)** | **88.35 ± 3.25 ms** | **84.92 ms** | **752 MiB/s** | **1.68×** |
+| `simdjson 5.6` On Demand (`for (auto f : o)` loop) | 88.97 ± 3.57 ms | 82.15 ms | 747 MiB/s | 1.66× |
+| **`goosejson` (borrowed `const u8[:]`)** | **90.87 ± 2.38 ms** | **88.58 ms** | **732 MiB/s** | **1.63×** |
+| `simdjson 5.6` DOM (parse + walk) | 124.82 ± 3.41 ms | 120.27 ms | 533 MiB/s | 1.19× |
+| `simdjson 5.6` On Demand (`o["key"]` lookup) | 137.27 ± 2.32 ms | 133.17 ms | 484 MiB/s | 1.08× |
+| Rust `serde_json 1.0.157` (`&'a str`) | 148.09 ± 6.87 ms | 142.51 ms | 449 MiB/s | 1.00× |
+| Go `1.27.5` `encoding/json/v2` | 446.63 ± 15.26 ms | 424.96 ms | 149 MiB/s | 0.33× |
+
+### Sparse Projection & Full-Document Validation (`66.5 MiB/run`, P-core 0)
+
+**Sparse projection** decodes only `symbol` + `price` per order while skipping `side`, `qty`, `user`, `fills`, and `flags` (exercising `jsontext/mask.goose` `skip_container_masked`). **Validation** checks full RFC 8259 / 7493 validity (`jsontext::is_valid`).
+
+| Workload & Implementation | Mean ± σ | Min | Throughput | vs. Rust |
+|---|---:|---:|---:|---:|
+| Sparse (ordered) — `simdjson 5.6` On Demand* | 18.64 ± 0.75 ms | 17.80 ms | 3,566 MiB/s | 3.21× |
+| **Sparse (ordered) — `goosejson` (`mask.goose`)** | **54.21 ± 1.37 ms** | **52.28 ms** | **1,226 MiB/s** | **1.10×** |
+| Sparse (ordered) — Rust `serde_json 1.0.157` | 59.80 ± 2.51 ms | 56.11 ms | 1,112 MiB/s | 1.00× |
+| Sparse (ordered) — Go `1.27.5` `encoding/json/v2` | 238.84 ± 8.96 ms | 231.37 ms | 278 MiB/s | 0.25× |
+| Sparse (random) — `simdjson 5.6` On Demand* | 40.20 ± 1.44 ms | 37.72 ms | 1,654 MiB/s | 2.20× |
+| **Sparse (random) — `goosejson` (`mask.goose`)** | **82.69 ± 3.67 ms** | **78.38 ms** | **804 MiB/s** | **1.07×** |
+| Sparse (random) — Rust `serde_json 1.0.157` | 88.50 ± 1.70 ms | 86.40 ms | 751 MiB/s | 1.00× |
+| Sparse (random) — Go `1.27.5` `encoding/json/v2` | 285.36 ± 9.54 ms | 271.81 ms | 233 MiB/s | 0.31× |
+| Validate — `simdjson 5.6` DOM (`parser.parse`) | 33.72 ± 0.76 ms | 32.84 ms | 1,972 MiB/s | 1.66× |
+| Validate — Rust `serde_json` (`IgnoredAny`) | 56.00 ± 1.06 ms | 54.23 ms | 1,187 MiB/s | 1.00× |
+| **Validate — `goosejson` (`jsontext::is_valid`)** | **56.80 ± 1.96 ms** | **54.62 ms** | **1,170 MiB/s** | **0.99×** |
+| Validate — Go `1.27.5` `jsontext.Value.IsValid` | 113.41 ± 2.61 ms | 110.43 ms | 586 MiB/s | 0.49× |
+
+*(\*`simdjson` On Demand skips unread subtrees on its Stage-1 tape without validating their syntax/numbers/escapes; `goosejson`, Rust `serde_json`, and Go `json/v2` fully validate every skipped value per RFC 8259 / 7493.)*
+
+### Single-Threaded Marshal (`66.3–66.5 MiB/run`, `250,000` orders, P-core 0)
 
 | Implementation | Mean ± σ | Min | Throughput | vs. Rust |
 |---|---:|---:|---:|---:|
@@ -83,31 +121,47 @@ Toolchains: Goose (`clang -O2`), `simdjson 5.6.0` (C++20 `-O3 -march=native`, `h
 | Rust `serde_json 1.0.157` (`to_vec`) | 65.37 ± 2.51 ms | 60.37 ms | 1,017 MiB/s | 1.00× |
 | Go `1.27.5` `encoding/json/v2` | 246.38 ± 11.23 ms | 237.74 ms | 269 MiB/s | 0.27× |
 
-### NDJSON vs. `simdjson 5.6.0` (`iterate_many` / `parse_many`)
+### NDJSON vs. `simdjson 5.6.0` — Ordered & Random Keys (`66.5 MiB`, `250,000` orders)
 
-In-process timing (excludes startup and file I/O) on `66.5 MiB` NDJSON (`250,000` full `Order` structs with `f64` fields, identical checksum `499906369687000`, 10 runs). Single-core runs pinned to P-core 0 (`taskset -c 0`); multi-core runs use all cores on the Intel Core i9-14900.
+In-process timing (excludes startup and file I/O), identical checksum `499906369687000`, 10 runs. Single-core runs pinned to P-core 0 (`taskset -c 0`); multi-core runs use all cores on the Intel Core i9-14900.
 
-#### Single-Core NDJSON (`66.5 MiB`, `250,000` orders)
+| Mode & Implementation | Ordered (mean / min / MiB/s) | Random Keys (mean / min / MiB/s) |
+|---|---:|---:|
+| **1-Core — `goosejson::unmarshal_lines` (inline, fresh)** | **28.04 ms / 27.41 ms / 2,371 MiB/s** | **88.09 ms / 85.11 ms / 755 MiB/s** |
+| 1-Core — `simdjson 5.6` `iterate_many` (reused `vector`*) | 34.03 ms / 33.76 ms / 1,954 MiB/s | 88.88 ms / 85.20 ms / 748 MiB/s |
+| 1-Core — `simdjson 5.6` `iterate_many` (`o["key"]` lookup) | 34.03 ms / 33.76 ms / 1,954 MiB/s | 137.11 ms / 133.32 ms / 485 MiB/s |
+| **Multi-Core — `goosejson::unmarshal_lines_par` (reused, flat)** | **7.49 ms / 6.55 ms / 8.67 GiB/s** | **11.47 ms / 10.30 ms / 5.66 GiB/s** |
+| **Multi-Core — `goosejson::unmarshal_lines_par` (fresh, flat)** | **12.98 ms / 11.56 ms / 5.00 GiB/s** | **18.12 ms / 16.09 ms / 3.58 GiB/s** |
+| Multi-Core — `simdjson 5.6` `iterate_many` (32× `std::thread`†) | 11.84 ms / 10.71 ms / 5.48 GiB/s | 17.68 ms / 14.52 ms / 3.67 GiB/s |
+| Multi-Core — `simdjson 5.6` (`SIMDJSON_THREADS_ENABLED=1`, 2T) | 28.03 ms / 26.58 ms / 2.32 GiB/s | 75.90 ms / 73.21 ms / 876 MiB/s |
 
-| Implementation | Mean ± σ | Min | Throughput | vs. `simdjson` reused |
+*(\*For `simdjson`, the best On Demand strategy is shown per column: `o["key"]` lookup on ordered keys and single-pass `for (auto f : o)` on random keys, using a pre-allocated reused `std::vector<Order>`. †Spawns 32 `std::thread`s per run into 32 sharded vectors; `goosejson`'s `par for` + `chunk_at` reuses its runtime worker pool and writes directly into a single flat `OrderO[>..]`. Structs with integer/string/enum/bool fields run in `unmarshal_lines_par` on stock Goose `v2026.7`; structs with `f64`/`f32` fields additionally require `std::parse_flt` to be pure/stackless in Goose's stdlib.)*
+
+### Parallel Single-Document JSON & Marshal (`66.3–66.5 MiB`, `250,000` orders, all cores)
+
+Timed in-process over 10 runs on a single `66.5 MiB` `{"orders":[...]}` JSON document (`250,000` orders, checksum `499906369687000`):
+
+| Workload & Implementation | Mean ± σ | Min | Throughput | Speedup vs. 1-Core |
 |---|---:|---:|---:|---:|
-| **`goosejson::unmarshal_lines` (borrowed `const u8[:]`, fresh)** | **27.61 ± 0.31 ms** | **27.17 ms** | **2,407 MiB/s** | **1.17×** |
-| **`goosejson::unmarshal_lines` (inline `u8[..C]`, fresh)** | **28.23 ± 1.24 ms** | **26.51 ms** | **2,355 MiB/s** | **1.14×** |
-| **`goosejson::unmarshal_lines` (inline `u8[..C]`, reused)** | **28.81 ± 0.49 ms** | **27.91 ms** | **2,308 MiB/s** | **1.12×** |
-| `simdjson 5.6` `iterate_many` (On Demand stream, no struct) | 29.82 ± 0.53 ms | 29.02 ms | 2,230 MiB/s | 1.08× |
-| `simdjson 5.6` `iterate_many` (typed structs, reused `vector`) | 32.19 ± 0.57 ms | 31.59 ms | 2,065 MiB/s | 1.00× |
-| `simdjson 5.6` `iterate_many` (typed structs, fresh `vector`*) | 79.14 ± 3.55 ms | 69.11 ms | 840 MiB/s | 0.41× |
-| `simdjson 5.6` `parse_many` (DOM, fresh `vector`) | 118.79 ± 14.61 ms | 102.90 ms | 560 MiB/s | 0.27× |
+| **Marshal — `goosejson::marshal_lines_par` (`par for` + `chunk_at`)** | **10.14 ± 1.35 ms** | **7.79 ms** | **6.39 GiB/s** | **2.63×** |
+| **Marshal — `goosejson::marshal_array_par` (`par for` + `chunk_at`)** | **10.49 ± 1.75 ms** | **7.04 ms** | **6.17 GiB/s** | **2.54×** |
+| Marshal (1-core) — `goosejson::marshal_into` | 26.63 ± 1.24 ms | 24.74 ms | 2.43 GiB/s | 1.00× |
+| **Array Unmarshal (ordered) — `goosejson::unmarshal_field_array_par`** | **17.60 ± 2.48 ms** | **15.29 ms** | **3.69 GiB/s** | **1.70×** (`2.02×` vs. `simdjson`) |
+| Array Unmarshal (ordered, 1-core) — `goosejson` inline | 29.86 ± 0.28 ms | 29.60 ms | 2.17 GiB/s | 1.00× |
+| Array Unmarshal (ordered, 1-core) — `simdjson 5.6` On Demand | 35.59 ± 1.14 ms | 34.60 ms | 1.82 GiB/s | 0.84× |
+| **Array Unmarshal (random) — `goosejson::unmarshal_field_array_par`** | **26.21 ± 2.48 ms** | **22.57 ms** | **2.48 GiB/s** | **3.48×** (`3.26×` vs. `simdjson`) |
+| Array Unmarshal (random, 1-core) — `simdjson 5.6` On Demand (`for` loop) | 85.44 ± 2.03 ms | 82.29 ms | 778 MiB/s | 1.07× |
+| Array Unmarshal (random, 1-core) — `goosejson` inline | 91.27 ± 2.28 ms | 88.27 ms | 728 MiB/s | 1.00× |
 
-#### Multi-Core NDJSON (`66.5 MiB`, `250,000` orders)
+### Variable-Size Packed Structs & Compact Position-Independent DOMs (`66.5 MiB/run`, P-core 0)
 
-| Implementation | Mean ± σ | Min | Throughput (mean / peak) | vs. `simdjson` 2T |
-|---|---:|---:|---:|---:|
-| **`goosejson::unmarshal_lines_par` (reused `out`, flat array)** | **7.69 ± 1.18 ms** | **6.60 ms** | **8.45 / 9.83 GiB/s** (`8,648 MiB/s`) | **3.80×** |
-| **`goosejson::unmarshal_lines_par` (fresh `out`, flat array)** | **14.27 ± 1.84 ms** | **11.79 ms** | **4.55 / 5.51 GiB/s** (`4,657 MiB/s`) | **2.05×** |
-| `simdjson 5.6` `iterate_many` (32× `std::thread` sharded, reused†) | 15.25 ± 1.14 ms | 13.91 ms | 4.26 / 4.67 GiB/s (`4,359 MiB/s`) | 1.92× |
-| `simdjson 5.6` `iterate_many` (`SIMDJSON_THREADS_ENABLED=1`, reused) | 29.21 ± 1.85 ms | 26.64 ms | 2.22 / 2.44 GiB/s (`2,276 MiB/s`) | 1.00× |
-| `simdjson 5.6` `iterate_many` (`SIMDJSON_THREADS_ENABLED=1`, fresh*) | 83.13 ± 6.91 ms | 76.37 ms | 800 / 871 MiB/s | 0.35× |
-| `goosejson::split_ndjson_lines_par` (line-offset index only) | 6.11 ± 0.66 ms | 5.50 ms | 10.6 / 12.1 GiB/s (`10,880 MiB/s`) | — |
+Single-core runs pinned to P-core 0 (`100 × 2,500` orders, identical checksum `499906369687000`). Packed structs (`OrderP` using `u8[varint]`, `Fill[varint]`, `i32[varint]`) and `PackedNode` DOMs have zero external pointers and serialize directly via Goose's built-in `to_bytes` / verified `from_bytes`.
 
-*(\*Unreserved fresh `std::vector<Order>` incurs geometric reallocations, whereas Goose's bump-pointer data stack grows in place with near-zero overhead. †The C++ 32-thread baseline spawns `std::thread`s per run into 32 sharded vectors; Goose's `par for` + `chunk_at` reuses its runtime worker pool and writes directly into a single flat `OrderO[>..]`. Structs with integer/string/enum/bool fields run in `unmarshal_lines_par` on stock Goose `v2026.7`; structs with `f64`/`f32` fields additionally require `std::parse_flt` to be pure/stackless in Goose's stdlib.)*
+| Representation & Operation | Footprint | Ordered (mean / MiB/s) | Random Keys (mean / MiB/s) |
+|---|---:|---:|---:|
+| **`OrderP` packed JSON unmarshal (`u8[varint]` + `T[varint]`)** | **119 B/order** (`0.43×` JSON, `2.29×` smaller than `OrderO`) | **35.62 ms / 1,866 MiB/s** | 194.65 ms / 342 MiB/s |
+| **`OrderP` verified binary reload (`from_bytes<OrderP[>..]>`)** | **28.4 MiB** for 250k orders | **6.82 ms / 4,163 MiB/s** *(9.75 GiB/s JSON-eq)* | — |
+| `simdjson 5.6` DOM (parse + walk) | tape + string buf | 55.48 ms / 1,198 MiB/s | 121.76 ms / 546 MiB/s |
+| **`jsonv2::PackedNode` DOM (`PackedVal..` + `&<u32>?`, parse + walk)** | **19 B/node** (`1.13 MiB` / 60k nodes) | **64.94 ms / 1,024 MiB/s** | **122.15 ms / 544 MiB/s** |
+| **`jsonv2::PackedNode` verified binary DOM reload (`from_bytes`)** | **19 B/node** (self-relative links verified) | **50.21 ms / 2,249 MiB/s** | — |
+| **`jsonv2::Dom` zero-copy borrowed DOM (`root struct`, parse + walk)** | 4-byte `&<u32>?` links, O(1) drop | **89.17 ms / 746 MiB/s** | 127.58 ms / 521 MiB/s |

@@ -21,6 +21,8 @@ inline fn is_zero_val(v: f32&) -> bool { v == 0.0 }
 inline fn is_zero_val(v: bool&) -> bool { !v }
 inline fn is_zero_val(v: (const u8[:])&) -> bool { v.len == 0 }
 inline fn is_zero_val(v: u8[>..]&) -> bool { v.len == 0 }
+inline fn is_zero_val(v: const u8[varint]&) -> bool { v.len == 0 }
+inline fn is_zero_val(v: const u8[]&) -> bool { v.len == 0 }
 inline fn is_zero_val(v: RawValue&) -> bool { v.raw.len == 0 }
 inline fn is_zero_val<T>(v: T&) -> bool {
     const for <C> in [8, 16, 24, 32, 48, 64, 128, 256] {
@@ -90,6 +92,16 @@ fn marshal_json_to(enc: jsontext::Encoder&, v: (const u8[:])&, opts: Options&, e
 }
 
 fn marshal_json_to(enc: jsontext::Encoder&, v: u8[>..]&, opts: Options&, err: Error&) -> bool {
+    guard jsontext::write_string(enc, v) else { return set_syntax_err(err, "marshal", enc.err); }
+    return true;
+}
+
+fn marshal_json_to(enc: jsontext::Encoder&, v: const u8[varint]&, opts: Options&, err: Error&) -> bool {
+    guard jsontext::write_string(enc, v) else { return set_syntax_err(err, "marshal", enc.err); }
+    return true;
+}
+
+fn marshal_json_to(enc: jsontext::Encoder&, v: const u8[]&, opts: Options&, err: Error&) -> bool {
     guard jsontext::write_string(enc, v) else { return set_syntax_err(err, "marshal", enc.err); }
     return true;
 }
@@ -236,6 +248,10 @@ fn marshal_json_to(enc: jsontext::Encoder&, xs: u32[>..]&, opts: Options&, err: 
 fn marshal_json_to(enc: jsontext::Encoder&, xs: f64[>..]&, opts: Options&, err: Error&) -> bool { marshal_array(enc, xs, opts, err) }
 fn marshal_json_to(enc: jsontext::Encoder&, xs: f32[>..]&, opts: Options&, err: Error&) -> bool { marshal_array(enc, xs, opts, err) }
 fn marshal_json_to(enc: jsontext::Encoder&, xs: bool[>..]&, opts: Options&, err: Error&) -> bool { marshal_array(enc, xs, opts, err) }
+fn marshal_json_to(enc: jsontext::Encoder&, xs: const i64[varint]&, opts: Options&, err: Error&) -> bool { marshal_lim_array(enc, xs, opts, err) }
+fn marshal_json_to(enc: jsontext::Encoder&, xs: const i32[varint]&, opts: Options&, err: Error&) -> bool { marshal_lim_array(enc, xs, opts, err) }
+fn marshal_json_to(enc: jsontext::Encoder&, xs: const f64[varint]&, opts: Options&, err: Error&) -> bool { marshal_lim_array(enc, xs, opts, err) }
+fn marshal_json_to(enc: jsontext::Encoder&, xs: const bool[varint]&, opts: Options&, err: Error&) -> bool { marshal_lim_array(enc, xs, opts, err) }
 
 // --- Generic struct & inline-string marshaler via `const for` ---------------
 

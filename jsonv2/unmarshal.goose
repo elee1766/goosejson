@@ -7,6 +7,7 @@ import std;
 import jsontext.token;
 import jsontext.state;
 import jsontext.scan;
+import jsontext.mask;
 import jsontext.decode;
 import .options;
 import .error;
@@ -595,8 +596,8 @@ fn unmarshal_struct_unordered_fast<T>(
     var seen_mask = seen_in;
 
     loop {
-        pos = jsontext::skip_ws_src(src, pos);
-        guard pos < src.len else {
+        if pos >= 0 && pos < src.len && src[pos] <= ' ' { pos = jsontext::skip_ws_src(src, pos); }
+        guard pos >= 0 && pos < src.len else {
             dec.pos = pos;
             jsontext::dec_fail(dec, "unexpected EOF in object");
             return set_syntax_err(err, "unmarshal", dec.err);
@@ -616,7 +617,8 @@ fn unmarshal_struct_unordered_fast<T>(
                 jsontext::dec_fail(dec, "expected ',' or '}' in object");
                 return set_syntax_err(err, "unmarshal", dec.err);
             }
-            pos = jsontext::skip_ws_src(src, pos + 1);
+            pos += 1;
+            if pos < src.len && src[pos] <= ' ' { pos = jsontext::skip_ws_src(src, pos); }
             guard pos < src.len else {
                 dec.pos = pos;
                 jsontext::dec_fail(dec, "unexpected EOF after ','");
@@ -630,13 +632,21 @@ fn unmarshal_struct_unordered_fast<T>(
             return set_syntax_err(err, "unmarshal", dec.err);
         }
         let ks = pos + 1;
-        let kend, kesc = jsontext::scan_string_end_src(src, ks, check_utf8);
-        guard kend >= 0 else {
-            dec.pos = pos;
-            jsontext::dec_fail(dec, "invalid string in object name");
-            return set_syntax_err(err, "unmarshal", dec.err);
+        var kend: i64 = -1;
+        var kesc = false;
+        let kslen = jsontext::scan_string_len_fast(src, ks, check_utf8);
+        if kslen >= 0 {
+            kend = ks + kslen;
+        } else {
+            kend, kesc = jsontext::scan_string_end_src_slow(src, ks, check_utf8);
+            guard kend >= 0 else {
+                dec.pos = pos;
+                jsontext::dec_fail(dec, "invalid string in object name");
+                return set_syntax_err(err, "unmarshal", dec.err);
+            }
         }
-        pos = jsontext::skip_ws_src(src, kend + 1);
+        pos = kend + 1;
+        if pos < src.len && src[pos] != ':' { pos = jsontext::skip_ws_src(src, pos); }
         guard pos < src.len && src[pos] == ':' else {
             dec.pos = pos;
             jsontext::dec_fail(dec, "expected ':' after object name");
@@ -653,14 +663,14 @@ fn unmarshal_struct_unordered_fast<T>(
         }
 
         let klen = key.len;
-        let k0: u8 = if klen > 0 { key[0] } else { 0 };
+        let ktag: i64 = if klen > 0 { (klen << 8) | (key[0] as i64) } else { 0 };
         var fi: u64 = 0;
         var matched = false;
         const for <N, A, U> in fields<T> {
             if !matched {
                 let fname = field_name(out, N);
                 let hit = if !ci {
-                    fname.len > 0 && klen == fname.len && k0 == fname[0] && key == fname
+                    fname.len > 0 && ktag == ((fname.len << 8) | (fname[0] as i64)) && key == fname
                 } else {
                     fname.len > 0 && eq_fold_ascii(key, fname)
                 };
@@ -726,6 +736,12 @@ fn unmarshal_struct_unordered_fast<T>(
             dec.pos = pos;
             return set_semantic_dec(err, dec, "unknown object member name");
         }
+        let next_pos = jsontext::skip_value_src(src, pos, dec.st.max_depth, dec.depth, check_utf8);
+        if next_pos >= 0 {
+            pos = next_pos;
+            continue;
+        }
+        // Slow diagnostic fallback on malformed skipped value
         dec.pos = pos;
         dec.st.cur_state = jsontext::ST_TOP_BEFORE;
         guard jsontext::skip_value(dec) else { return set_syntax_err(err, "unmarshal", dec.err); }
@@ -830,7 +846,16 @@ fn unmarshal_json_from<T>(src: const u8[:], dec: jsontext::Decoder&, out: T&, op
             let fname = field_name(out, N);
             if fname.len > 0 {
                 var np = jsontext::consume_key_fast(src, pos, fname, first);
-                if np < 0 { np = jsontext::match_key_ws(src, pos, fname, first); }
+                if np < 0 {
+                    // Only call out-of-line whitespace-tolerant matcher if whitespace or a matching first char could be present.
+                    let maybe_ws = pos < src.len && (src[pos] <= ' '
+                        || (first && src[pos] == '"' && pos + 1 < src.len && src[pos + 1] == fname[0])
+                        || (!first && src[pos] == ',' && pos + 1 < src.len && (src[pos + 1] <= ' '
+                            || (src[pos + 1] == '"' && pos + 2 < src.len && src[pos + 2] == fname[0]))));
+                    if maybe_ws {
+                        np = jsontext::match_key_ws(src, pos, fname, first);
+                    }
+                }
                 if np >= 0 {
                     pos = np;
                     const if same<U, i64> {

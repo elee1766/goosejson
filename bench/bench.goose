@@ -84,6 +84,17 @@ fn jsonv2::marshal_json_to(enc: jsontext::Encoder&, xs: OrderO[>..]&, opts: json
     jsonv2::marshal_array(enc, xs, opts, err)
 }
 
+struct SparseOrder {
+    symbol: const u8[:] = "",
+    price:  f64,
+}
+struct SparseBook {
+    orders: SparseOrder[>..] = [],
+}
+fn jsonv2::unmarshal_json_from(src: const u8[:], dec: jsontext::Decoder&, out: SparseOrder[>..]&, opts: jsonv2::Options&, err: jsonv2::Error&) -> bool {
+    jsonv2::unmarshal_array(src, dec, out, opts, err)
+}
+
 fn report(label: const u8[:], times_ms: f64[:], total_bytes: u64, checksum: u64) {
     var sum:  f64 = 0.0;
     var best: f64 = times_ms[0];
@@ -106,7 +117,7 @@ fn report(label: const u8[:], times_ms: f64[:], total_bytes: u64, checksum: u64)
 fn main() {
     let argv = args();
     guard argv.len >= 4 else {
-        write_stderr("usage: bench <unmarshal-borrowed|unmarshal-inline|marshal|marshal-into> <file.json> <iters> [runs=10]\n");
+        write_stderr("usage: bench <unmarshal-borrowed|unmarshal-inline|sparse|is-valid|marshal|marshal-into> <file.json> <iters> [runs=10]\n");
         exit(1);
     }
     let mode = argv[1];
@@ -225,5 +236,45 @@ fn main() {
             last_bytes = total_bytes;
         }
         report("goosejson_marshal_into", times, last_bytes, 0);
+    } else if mode == "sparse" {
+        for _ in 10 {
+            var book = SparseBook { .. };
+            let err = jsonv2::unmarshal(src, book);
+            if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
+        }
+        var last_checksum: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var checksum: u64 = 0;
+            for _ in iters {
+                var book = SparseBook { .. };
+                let err = jsonv2::unmarshal(src, book);
+                if !jsonv2::is_ok(err) { write_stderr(str(jsonv2::error_string(err), "\n")); exit(1); }
+                var acc: u64 = book.orders.len as u64;
+                for o in book.orders {
+                    acc += o.symbol.len as u64;
+                    acc += (o.price as! i64) as u64;
+                }
+                checksum += acc;
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_checksum = checksum;
+        }
+        report("goosejson_sparse", times, (src.len * iters) as u64, last_checksum);
+    } else if mode == "is-valid" {
+        for _ in 10 {
+            assert(jsontext::is_valid(src));
+        }
+        var last_ok: u64 = 0;
+        for _ in runs {
+            let t0 = clock_ns();
+            var ok_cnt: u64 = 0;
+            for _ in iters {
+                if jsontext::is_valid(src) { ok_cnt += 1; }
+            }
+            times.push((clock_ns() - t0) / 1000000.0);
+            last_ok = ok_cnt;
+        }
+        report("goosejson_is_valid", times, (src.len * iters) as u64, last_ok);
     }
 }

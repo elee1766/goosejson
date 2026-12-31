@@ -5,18 +5,12 @@ import std;
 import .token;
 import .state;
 import .scan;
+import .mask;
 import .decode;
 import .encode;
 
 fn is_valid(v: const u8[:], opts: Options = Options { .. }) -> bool {
-    var cls: u8[>..] = [];
-    if v.len >= 128 {
-        cls.resize(v.len, 0);
-        scan_build(v, cls);
-    }
-    var dec = Decoder { src: v, cls: cls, opts: opts, st: StateMachine { max_depth: opts.max_depth, .. }, .. };
-    if !skip_value(dec) { return false; }
-    return finish(dec);
+    is_valid_fast(v, opts.max_depth, !opts.allow_invalid_utf8)
 }
 
 fn compact(v: const u8[:], out: u8[>..]&, opts: Options = Options { .. }) -> SyntaxError {

@@ -205,6 +205,86 @@ fn test_simd_large_input() {
     }
 }
 
+fn test_mask_block_boundaries() {
+    // 1. Backslash runs of length 1, 2, 3, 63, 64, 65 crossing 64-byte boundaries inside objects
+    let run_lens: i64[6] = [1, 2, 3, 63, 64, 65];
+    for p in 60..66 {
+        for rlen in run_lens {
+            var doc: u8[>..] = [];
+            doc.append("{\"k\":\"");
+            for _ in p { doc.push('a'); }
+            for _ in rlen { doc.push('\\'); }
+            if rlen % 2 == 1 {
+                // Odd run escapes the following quote -> string continues, then closes cleanly
+                doc.append("\"ok\"}");
+            } else {
+                // Even run does NOT escape the following 'x' -> valid string
+                doc.append("x\"}");
+            }
+            assert(jsontext::is_valid(doc));
+
+            // Invalid escape after even-length run (`\\` followed by `\q`)
+            var bad: u8[>..] = [];
+            bad.append("{\"k\":\"");
+            for _ in p { bad.push('a'); }
+            for _ in rlen { bad.push('\\'); }
+            if rlen % 2 == 0 {
+                bad.append("\\q\"}");
+                assert(!jsontext::is_valid(bad));
+            }
+        }
+    }
+
+    // 2. Surrogate pairs and UTF-8 sequences crossing 64-byte block boundary
+    for p in 56..68 {
+        var ok_sur: u8[>..] = [];
+        ok_sur.append("{\"s\":\"");
+        for _ in p { ok_sur.push('x'); }
+        ok_sur.append("\\uD83D\\uDE00\"}");
+        assert(jsontext::is_valid(ok_sur));
+
+        var bad_sur: u8[>..] = [];
+        bad_sur.append("{\"s\":\"");
+        for _ in p { bad_sur.push('x'); }
+        bad_sur.append("\\uD83D\"}");
+        assert(!jsontext::is_valid(bad_sur));
+
+        var ok_utf8: u8[>..] = [];
+        ok_utf8.append("{\"u\":\"");
+        for _ in p { ok_utf8.push('x'); }
+        ok_utf8.append("\xF0\x9F\x9A\x80\"}");
+        assert(jsontext::is_valid(ok_utf8));
+
+        var bad_utf8: u8[>..] = [];
+        bad_utf8.append("{\"u\":\"");
+        for _ in p { bad_utf8.push('x'); }
+        bad_utf8.append("\xF0\x9F\"}");
+        assert(!jsontext::is_valid(bad_utf8));
+    }
+
+    // 3. Numbers straddling 64-byte boundary (valid vs trailing garbage)
+    for p in 55..66 {
+        var ok_num: u8[>..] = [];
+        ok_num.append("{\"p\":\"");
+        for _ in p { ok_num.push('z'); }
+        ok_num.append("\",\"n\":1234567890}");
+        assert(jsontext::is_valid(ok_num));
+
+        var bad_num: u8[>..] = [];
+        bad_num.append("{\"p\":\"");
+        for _ in p { bad_num.push('z'); }
+        bad_num.append("\",\"n\":12345abc}");
+        assert(!jsontext::is_valid(bad_num));
+    }
+
+    // 4. Container ending mid-block must not falsely trigger on bytes belonging to outer document
+    var multi: u8[>..] = [];
+    multi.append("{\"a\":1}\x00");
+    let end = jsontext::skip_container_masked(multi, 0, 128, 0, true);
+    assert(end == 7);
+    assert(!jsontext::is_valid(multi));
+}
+
 fn main() {
     test_token_stream();
     test_read_value_and_pointer();
@@ -212,5 +292,6 @@ fn main() {
     test_encoder_and_html_escape();
     test_float_formatting_edge_cases();
     test_simd_large_input();
+    test_mask_block_boundaries();
     print("jsontext tests passed!");
 }

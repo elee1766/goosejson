@@ -7,6 +7,7 @@ import std;
 import .token;
 import .state;
 import .scan;
+import .mask;
 
 struct Decoder {
     src:        const u8[:],
@@ -521,12 +522,21 @@ fn read_value_span(d: Decoder&) -> i64, i64, bool {
         return start, d.pos, true;
     }
 
-    // Container value: step iteratively without recursion or float parsing until depth returns to base_depth
+    // Container value: try fast lazy 64-byte SIMD+SWAR bitmask scanner first;
+    // on error, fall through to the StateMachine loop below for exact byte-offset & RFC 6901 pointer.
+    let check_utf8 = d.check_utf8 && !d.opts.allow_invalid_utf8;
+    let masked_end = skip_container_masked(d.src, start, d.st.max_depth, state_depth(d.st) as! i32, check_utf8);
+    if masked_end >= 0 {
+        d.pos = masked_end;
+        finish_scalar(d);
+        return start, masked_end, true;
+    }
+
+    // Error-diagnostic fallback: step iteratively with StateMachine to pinpoint exact error offset.
     d.pos += 1;
     let pushed = if c0 == '{' { state_push_obj(d.st) } else { state_push_arr(d.st) };
     guard pushed else { dec_fail(d, "exceeded max nesting depth"); return 0, 0, false; }
 
-    let check_utf8 = d.check_utf8 && !d.opts.allow_invalid_utf8;
     while state_depth(d.st) > base_depth {
         let st = state_cur(d.st);
         if st == ST_OBJ_FIRST || st == ST_OBJ_NEXT {
