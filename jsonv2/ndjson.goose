@@ -122,6 +122,8 @@ fn fill_ndjson_lines_range(src: const u8[:], lo: i64, hi: i64, rs: distinct i64[
 }
 
 // Decode all non-empty lines in `src[lo..hi]` directly into partitioned slice `dst`.
+// Reuses one `Decoder` + `Error` across the entire chunk and streams directly across `src[..hi]`
+// so the fast 16/24-byte SWAR windows stay active on every line (zero Pass-2 newline scan).
 // Returns -1 on success, or the byte offset of the first failing line.
 fn decode_ndjson_chunk<T>(
     src:    const u8[:],
@@ -132,65 +134,40 @@ fn decode_ndjson_chunk<T>(
     reused: bool,
     opts:   Options,
 ) -> i64 {
-    var k:          i64     = 0;
-    var flags:      u8[256] = [0; 256];
-    var line_start: i64     = lo;
-    var off:        i64     = lo;
-    while off < hi {
-        let rem = hi - off;
-        let n = if rem > 256 { 256 } else { rem };
-        let chunk = src[off..off + n];
-        simd for i in n {
-            flags[i] = if chunk[i] == '\n' { 1 } else { 0 };
+    let view = src[..hi];
+    var opts_mut = opts;
+    var dec = jsontext::Decoder {
+        src:  view,
+        cls:  "",
+        opts: opts.text,
+        st:   jsontext::StateMachine { max_depth: opts.text.max_depth, .. },
+        fast: true,
+        ..
+    };
+    var err = no_error();
+    var pos = lo;
+    var k: i64 = 0;
+    while pos < hi {
+        if view[pos] <= ' ' {
+            pos = jsontext::skip_ws_src(view, pos);
+            if pos >= hi { break; }
         }
-        var j: i64 = 0;
-        let lim = n - 8;
-        while j <= lim {
-            var w = jsontext::scan_u64le(flags, j);
-            while w != 0 {
-                let nl = off + j + (ctz(w) >> 3);
-                var line_end = nl;
-                if line_end > line_start && src[line_end - 1] == '\r' { line_end -= 1; }
-                let s = jsontext::skip_ws_src(src[..line_end], line_start);
-                if s < line_end && k < dst.len {
-                    if reused { dst[k] = init; }
-                    let err = unmarshal(src[s..line_end], dst[k], opts);
-                    if !is_ok(err) { return s; }
-                    k += 1;
-                }
-                line_start = nl + 1;
-                w &= w - 1;
-            }
-            j += 8;
+        guard k < dst.len else { return pos; }
+        if reused { dst[k] = init; }
+        dec.pos = pos;
+        dec.depth = 0;
+        guard unmarshal_json_from(view, dec, dst[k], opts_mut, err) else { return pos; }
+        var end = dec.pos;
+        if end < hi && view[end] == '\n' {
+            pos = end + 1;
+        } else {
+            while end < hi && (view[end] == ' ' || view[end] == '\t' || view[end] == '\r') { end += 1; }
+            guard end == hi || view[end] == '\n' else { return pos; }
+            pos = if end < hi { end + 1 } else { hi };
         }
-        while j < n {
-            if flags[j] != 0 {
-                let nl = off + j;
-                var line_end = nl;
-                if line_end > line_start && src[line_end - 1] == '\r' { line_end -= 1; }
-                let s = jsontext::skip_ws_src(src[..line_end], line_start);
-                if s < line_end && k < dst.len {
-                    if reused { dst[k] = init; }
-                    let err = unmarshal(src[s..line_end], dst[k], opts);
-                    if !is_ok(err) { return s; }
-                    k += 1;
-                }
-                line_start = nl + 1;
-            }
-            j += 1;
-        }
-        off += n;
+        k += 1;
     }
-    if line_start < hi {
-        var line_end = hi;
-        if line_end > line_start && src[line_end - 1] == '\r' { line_end -= 1; }
-        let s = jsontext::skip_ws_src(src[..line_end], line_start);
-        if s < line_end && k < dst.len {
-            if reused { dst[k] = init; }
-            let err = unmarshal(src[s..line_end], dst[k], opts);
-            if !is_ok(err) { return s; }
-        }
-    }
+    guard k == dst.len else { return lo; }
     return -1;
 }
 
@@ -298,18 +275,53 @@ fn split_ndjson_lines_par(src: const u8[:], starts: distinct i64[>..]&, ends: di
     }
 }
 
-// Unmarshal newline-delimited JSON records directly into `out`.
+// Unmarshal newline-delimited JSON records directly into `out` (single-pass, zero index arrays).
 fn unmarshal_lines<T>(src: const u8[:], out: T[>..]&, opts: Options = Options { .. }) -> Error {
-    var starts: i64[>..] = [];
-    var ends:   i64[>..] = [];
-    split_ndjson_lines(src, starts, ends);
-    let count = starts.len;
     out.clear();
-    if count == 0 { return no_error(); }
-    out.resize(count, default_value<T>());
-    for i in count {
-        let err = unmarshal(src[starts[i]..ends[i]], out[i], opts);
-        if !is_ok(err) { return err; }
+    let n = src.len;
+    if n == 0 { return no_error(); }
+    var opts_mut = opts;
+    var dec = jsontext::Decoder {
+        src:  src,
+        cls:  "",
+        opts: opts.text,
+        st:   jsontext::StateMachine { max_depth: opts.text.max_depth, .. },
+        fast: true,
+        ..
+    };
+    var err = no_error();
+    let init = default_value<T>();
+    var pos: i64 = 0;
+    while pos < n {
+        if src[pos] <= ' ' {
+            pos = jsontext::skip_ws_src(src, pos);
+            if pos >= n { break; }
+        }
+        let elem .= out.push(init);
+        dec.pos = pos;
+        dec.depth = 0;
+        let ok = unmarshal_json_from(src, dec, elem, opts_mut, err);
+        var end = dec.pos;
+        var trailing_ok = false;
+        if ok {
+            if end < n && src[end] == '\n' {
+                pos = end + 1;
+                trailing_ok = true;
+            } else {
+                while end < n && (src[end] == ' ' || src[end] == '\t' || src[end] == '\r') { end += 1; }
+                if end == n || src[end] == '\n' {
+                    pos = if end < n { end + 1 } else { n };
+                    trailing_ok = true;
+                }
+            }
+        }
+        if !trailing_ok {
+            var le = pos;
+            while le < n && src[le] != '\n' { le += 1; }
+            if le > pos && src[le - 1] == '\r' { le -= 1; }
+            var dummy = init;
+            return unmarshal(src[pos..le], dummy, opts);
+        }
     }
     return no_error();
 }
