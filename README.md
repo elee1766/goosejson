@@ -19,7 +19,9 @@ An idiomatic [Goose](https://aardappel.github.io/goose/) JSON library modeled on
   - Zero-vtable custom codecs via UFCS overloads (`json::unmarshal_json_from` / `json::marshal_json_to`), optional field rename/ignore (`json::field_name`), `json::RawValue`, `json::Nullable<T>`, enums (`variants<E>`), `omit_zero_struct_fields`, `stringify_numbers`, and `reject_unknown_members`.
   - **Parallel multi-core JSON array & NDJSON pipelines** (`json/parallel.goose`): 2-pass stackless `par for` + `chunk_at` marshalers (`marshal_array_par`, `marshal_lines_par`) and a 2-state speculative 64-byte SIMD bracket/quote prefix-scan array unmarshaler (`unmarshal_array_par`, `unmarshal_field_array_par`) that splits any single large JSON array at exact depth-0 commas and decodes directly into a flat `T[>..]`.
   - **Variable-size packed structs** (`json/packed.goose`): direct in-place unmarshaling into `u8[varint]` / `T[varint]` / `u8[]` / `T[]` fields (`unmarshal_packed_array`, `unmarshal_packed_field_array`, `unmarshal_packed_struct`) with zero capacity caps, zero heap pointers, ~2.3× smaller memory footprint than `[..C]` structs, and native `to_bytes` / `from_bytes` binary snapshots.
-  - **Compact position-independent DOMs** (`json/dom.goose`): both a zero-copy borrowed DOM (`root struct Dom` with 4-byte self-relative `DomNode&<u32>?` links and O(1) bulk drop) and a 100% self-contained flat binary DOM (`PackedNode` using variable-mode `PackedVal..` + inline `u8[varint]` keys/strings + 4-byte `PackedNode&<u32>?` links, **19 B/node**, directly serializable with `to_bytes` / `from_bytes`).
+  - **Compact position-independent DOMs** (`json/dom.goose` & `json/tree.goose`):
+    - **Linkless single-array tree (`json::Value..` / `json::Member`, `json/tree.goose`)**: uses Goose's *"trees in one array"* recursive in-place construction (`Arr { elems: Value..[] }`, `Obj { members: Member[] }`) with zero heap pointers and zero `next`/`first` links (**12.5 B/node**, `1.08×` raw JSON, `1.57×` smaller than `PackedNode`), O(1) subtree skipping, built-in `copy(subtree)` / `==`, direct `to_bytes` / zero-link `from_bytes`, `marshal_value`, and embeddable dynamic `json::Value..` fields inside typed packed structs.
+    - **Linked DOMs (`json/dom.goose`)**: a zero-copy borrowed DOM (`root struct Dom` with 4-byte self-relative `DomNode&<u32>?` links and O(1) bulk drop) and a flat linked binary DOM (`PackedNode` with `PackedVal..` + `&<u32>?` links, **19.7 B/node**).
 
 ## Example
 
@@ -51,7 +53,7 @@ Requires Goose `v2026.7+`.
 ./test.sh
 ```
 
-Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, `json::unmarshal<RawValue>`, `json::dom_parse`, and `json::parse_packed_dom`:
+Passes **100% of [`nst/JSONTestSuite`](https://github.com/nst/JSONTestSuite)** (`318 / 318` `test_parsing` cases) across `jsontext::is_valid`, `jsontext::compact`, `jsontext::read_token` + `unescape_into`, `json::unmarshal<RawValue>`, `json::dom_parse`, `json::parse_packed_dom`, and `json::parse_tree` (including `to_bytes` / `from_bytes` round-trip verification):
 - **`y_*` (must accept):** `95 / 95` (0 failures)
 - **`n_*` (must reject):** `188 / 188` (0 failures)
 - **`i_*` (implementation-defined):** `35 / 35` (0 crashes — 10 huge-number cases accepted; 25 invalid UTF-8 / lone-surrogate / BOM / 500-deep nesting cases rejected per RFC 7493 / Go `json/v2` strict defaults)
@@ -165,3 +167,19 @@ Single-core runs pinned to P-core 0 (`100 × 2,500` orders, identical checksum `
 | **`json::PackedNode` DOM (`PackedVal..` + `&<u32>?`, parse + walk)** | **19 B/node** (`1.13 MiB` / 60k nodes) | **64.94 ms / 1,024 MiB/s** | **122.15 ms / 544 MiB/s** |
 | **`json::PackedNode` verified binary DOM reload (`from_bytes`)** | **19 B/node** (self-relative links verified) | **50.21 ms / 2,249 MiB/s** | — |
 | **`json::Dom` zero-copy borrowed DOM (`root struct`, parse + walk)** | 4-byte `&<u32>?` links, O(1) drop | **89.17 ms / 746 MiB/s** | 127.58 ms / 521 MiB/s |
+
+### Linkless Single-Array Tree (`json::Value..`) vs. Linked DOMs (`bench/bench_tree.goose`, P-core 0)
+
+Same `100 × 2,500` orders benchmark (`63.6 MiB/run`, `57,497` nodes/doc, bit-identical walk checksum `501889304200` and lookup checksum `104750000`, `clang -O2`):
+
+| Representation & Operation | Footprint | Ordered (mean / MiB/s) | Random Keys (mean / MiB/s) |
+|---|---:|---:|---:|
+| **`json::Value..` parse + full walk** | **720 KiB** (**12.5 B/node**, `1.08×` JSON, **1.57× smaller** than `PackedNode`) | **84.53 ms / 752 MiB/s** | **142.93 ms / 445 MiB/s** |
+| `json::PackedNode` parse + full walk | 1,133 KiB (19.7 B/node, `1.70×` JSON) | 91.85 ms / 693 MiB/s | 145.58 ms / 437 MiB/s |
+| `json::Dom` parse + full walk | borrowed slices + 4B `&<u32>?` links | 84.39 ms / 754 MiB/s | 140.12 ms / 454 MiB/s |
+| **`json::Value..` verified binary reload (`from_bytes` + walk)** | **720 KiB** (zero links to verify) | **33.70 ms / 2,038 MiB/s** (**1.69× faster**) | **81.63 ms / 841 MiB/s** (**1.57× faster**) |
+| `json::PackedNode` verified binary reload (`from_bytes` + walk) | 1,133 KiB (self-relative links verified) | 56.80 ms / 1,902 MiB/s | 128.21 ms / 842 MiB/s |
+| **`json::Value..` compact marshal (`marshal_value`)** | untyped DOM → JSON | **54.12 ms / 1,172 MiB/s** | **91.20 ms / 695 MiB/s** |
+| `json::Value..` sparse lookup (`symbol` + `price`) | sequential `for` + O(1) subtree skip | **1.51 ms / 42.2 GiB/s** | 10.84 ms / 5.87 GiB/s |
+| `json::PackedNode` sparse lookup (`symbol` + `price`) | branchless `next` link offset | **1.32 ms / 48.0 GiB/s** | **4.82 ms / 13.2 GiB/s** |
+| `json::Dom` sparse lookup (`symbol` + `price`) | borrowed slices + `next` link | 1.50 ms / 42.3 GiB/s | 12.81 ms / 4.97 GiB/s |

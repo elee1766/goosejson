@@ -25,4 +25,8 @@ echo "==> Checking & running json tests"
 "$GOOSE" check "$DIR/tests/test_json.goose"
 "$GOOSE" "$DIR/tests/test_json.goose"
 
+echo "==> Checking & running tree tests"
+"$GOOSE" check "$DIR/tests/test_tree.goose"
+"$GOOSE" "$DIR/tests/test_tree.goose"
+
 echo "==> All goosejson tests passed!"
